@@ -1,0 +1,35 @@
+strategy_id = "eth_fut_vwap_reversion"
+underlying = "ETH"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = false
+lifecycle_state = "SHADOW"
+strike_spec = "PERP"
+timeframes_sec = [900]
+needs_book = true
+risk_group = "CRYPTO_BETA"
+
+[params]
+timeframe_sec = 900
+fast_ema = 9
+slow_ema = 21
+trend_ema = 50
+rsi_period = 14
+rsi_buy_max = 48.0
+rsi_sell_min = 52.0
+min_atr_pct = 0.0012
+cooldown_bars = 3
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 1
+order_type = "MAKER"
+size_mult = 0.5
+
+[exit_plan]
+sl_pct = 0.00730
+target_pct = 0.01752
+trail_activate_pct = 0.00431
+trail_step_pct = 0.00216
+max_hold_min = 300
+max_spread_bps = 10.0
+min_top_book_qty = 200

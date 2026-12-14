@@ -1,0 +1,35 @@
+strategy_id = "doge_fut_vwap_reversion"
+underlying = "DOGE"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = false
+lifecycle_state = "SHADOW"
+strike_spec = "PERP"
+timeframes_sec = [900]
+needs_book = true
+risk_group = "CRYPTO_BETA"
+
+[params]
+timeframe_sec = 900
+vwap_lookback = 24
+zscore_entry = 1.75
+rsi_period = 14
+rsi_oversold = 32
+rsi_overbought = 68
+require_reversal_bar = 1
+max_ema_gap_pct = 0
+cooldown_bars = 2
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 1
+order_type = "MAKER"
+size_mult = 0.5
+
+[exit_plan]
+sl_pct = 0.00851
+target_pct = 0.02042
+trail_activate_pct = 0.00503
+trail_step_pct = 0.00251
+max_hold_min = 300
+max_spread_bps = 15.0
+min_top_book_qty = 200

@@ -1,0 +1,34 @@
+strategy_id = "slvon_fut_basis_spot_1h"
+underlying = "SLVON"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = true
+lifecycle_state = "PAPER"
+strike_spec = "PERP"
+timeframes_sec = [3600]
+needs_book = true
+risk_group = "METALS"
+
+[params]
+timeframe_sec = 3600
+basis_lookback = 48
+zscore_entry = 1.75
+min_abs_basis_bps = 8.0
+require_reversal_bar = 1
+cooldown_bars = 3
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 0
+allowed_directions = "SHORT"
+order_type = "MAKER"
+size_mult = 1.0
+btc_gate = "NONE"
+
+[exit_plan]
+sl_pct = 0.01344
+target_pct = 0.03226
+trail_activate_pct = 0.00794
+trail_step_pct = 0.00397
+max_hold_min = 1200
+max_spread_bps = 18.0
+min_top_book_qty = 300

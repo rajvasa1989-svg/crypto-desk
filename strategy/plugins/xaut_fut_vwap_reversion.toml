@@ -1,0 +1,35 @@
+strategy_id = "xaut_fut_vwap_reversion"
+underlying = "XAUT"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = false
+lifecycle_state = "PAPER"
+strike_spec = "PERP"
+timeframes_sec = [300]
+needs_book = true
+risk_group = "METALS"
+
+[params]
+timeframe_sec = 300
+vwap_lookback = 24
+zscore_entry = 1.75
+rsi_period = 14
+rsi_oversold = 32
+rsi_overbought = 68
+require_reversal_bar = 1
+max_ema_gap_pct = 0
+cooldown_bars = 2
+session_start_utc = 1
+session_end_utc = 20
+allow_weekends = 0
+order_type = "MAKER"
+size_mult = 1.0
+
+[exit_plan]
+sl_pct = 0.00550
+target_pct = 0.01320
+trail_activate_pct = 0.00325
+trail_step_pct = 0.00162
+max_hold_min = 100
+max_spread_bps = 10.0
+min_top_book_qty = 250

@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="desk-token" content="__CSRF_TOKEN__" />
+  <title>Crypto v2 — Delta Exchange India 24/7 Desk</title>
+  <link rel="stylesheet" href="/static/dashboard.css" />
+</head>
+<body>
+  <div id="codeChangeBanner" class="code-change-banner hidden">
+    <div id="codeChangeText" class="code-change-text">Code updated on disk — restart desk to apply changes.</div>
+    <button id="btnRestartDesk" class="btn btn-sm btn-primary" type="button">Restart Desk</button>
+  </div>
+
+  <div id="systemIssueBanner" class="auth-banner hidden">
+    <div class="auth-banner-text">
+      <strong id="systemIssueTitle">System Alert</strong>
+      <span id="systemIssueSub"></span>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span id="brandDot" class="brand-dot"></span>
+        <span class="brand-title">Crypto v2</span>
+      </div>
+      <button id="btnCmdPalette" class="cmd-trigger" type="button" title="Command Palette (Cmd+K or /)">
+        <span>Jump...</span><kbd class="kbd">Cmd+K</kbd>
+      </button>
+      <span id="sessionRegimePill" class="pill pill-blue">24/7 · Loading roster…</span>
+      <span id="deskModePill" class="pill pill-green">24/7 Paper</span>
+      <span id="liveMirrorPill" class="pill pill-amber">Paper Only (Live Locked)</span>
+      <div id="tickerStrip" class="ticker-strip"></div>
+    </div>
+    <div class="topbar-right">
+      <div class="topbar-right-row">
+        <button id="riskBlockChip" class="btn btn-sm btn-risk-chip hidden" type="button" title="New risk blocks logged — click to open Risk Block Logbook and dismiss">Risk Blocks: +0</button>
+        <button id="btnOpenDigest" class="btn btn-sm btn-digest" type="button" title="Open 24h EOD Quant Digest">24h Digest <span id="digestUnreadDot" class="digest-dot hidden"></span></button>
+        <button id="btnDensityToggle" class="btn btn-sm btn-ghost" type="button" title="Toggle Compact / Comfortable density">Compact</button>
+        <button id="btnTopbarRestart" class="btn btn-sm btn-ghost topbar-restart-btn" type="button" title="Restart Crypto v2 Desk (LaunchAgent KeepAlive)">Restart Desk</button>
+      </div>
+      <div class="topbar-right-row">
+        <span id="lossCapPill" class="pill pill-muted">SL Cap (10%): -₹5,000</span>
+        <button id="btnFlattenAll" class="btn btn-sm btn-danger-subtle" type="button">Flatten All</button>
+        <span id="clockText" class="clock">--:--:-- UTC | --:--:-- IST</span>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabbar">
+    <button class="tab-btn active" data-tab="live" type="button">
+      Paper Trade <span id="badgeLive" class="tab-badge hidden" role="button" tabindex="0" title="Open Paper Positions — click to jump to open trades">0</span><span id="badgeShadow" class="tab-badge badge-shadow hidden" role="button" tabindex="0" title="Shadow A/B strategies monitored in isolated shadow_desk.db — click to inspect Shadow trades">0S</span>
+    </button>
+    <button class="tab-btn" data-tab="trades" type="button">Trade</button>
+    <button class="tab-btn" data-tab="mirror" type="button">
+      Delta (Live) <span id="badgeMirror" class="tab-badge hidden">0</span>
+    </button>
+    <button class="tab-btn" data-tab="analytics" type="button">Analytics</button>
+    <button class="tab-btn" data-tab="settings" type="button">Settings</button>
+  </nav>
+
+  <main class="main">
+    <!-- TAB 1: PAPER TRADE -->
+    <section id="tab-live" class="tab-panel active">
+      <div class="spatial-hero-split">
+        <div id="kpiTodayCard" class="card hero-glass-primary accent-blue">
+          <div class="hero-top-row">
+            <div title="Closed/settled pool (₹50,000 + realized net P&amp;L). Updates only when trades close.">
+              <div class="hero-lbl">Rolling Capital (Settled INR)</div>
+              <div id="kpiCapital" class="hero-val">₹50,000</div>
+              <div id="kpiCapitalSub" class="hero-sub">Usable (95%): ₹47,500 · Settled vs ₹50,000: 0.0%</div>
+            </div>
+            <div class="hero-pnl-col">
+              <div class="hero-lbl">Today (UTC) Net P&amp;L</div>
+              <div id="kpiTodayPnl" class="hero-pnl-val muted">₹0</div>
+              <div id="kpiTodaySub" class="hero-sub">0 closed · 0W / 0L</div>
+            </div>
+          </div>
+          <div id="heroEngineSplit" class="hero-engine-split">
+            <button class="hero-engine-card" data-hero-engine="FUTURES" type="button" title="Open Today's Futures trades">
+              <div class="hero-engine-head">
+                <span class="hero-engine-lbl">Futures (Today)</span>
+                <strong id="heroFutPnl" class="hero-engine-val muted">₹0</strong>
+              </div>
+              <div class="hero-engine-bar"><div id="heroFutBar" class="hero-engine-fill" style="width:0%"></div></div>
+              <div id="heroFutSub" class="hero-engine-sub">0 closed · 0 open</div>
+            </button>
+            <button class="hero-engine-card" data-hero-engine="OPTIONS" type="button" title="Open Today's Options trades">
+              <div class="hero-engine-head">
+                <span class="hero-engine-lbl">Options (Today)</span>
+                <strong id="heroOptPnl" class="hero-engine-val muted">₹0</strong>
+              </div>
+              <div class="hero-engine-bar"><div id="heroOptBar" class="hero-engine-fill" style="width:0%"></div></div>
+              <div id="heroOptSub" class="hero-engine-sub">0 closed · 0 open</div>
+            </button>
+          </div>
+          <div class="hero-foot-strip">
+            <div class="hero-foot-item"><span id="kpiRealizedLbl">Closed Net (0t)</span><strong id="kpiRealized">₹0</strong></div>
+            <div class="hero-foot-item"><span>Today Fees + Funding</span><strong id="kpiDayFees" class="muted">₹0</strong></div>
+            <div class="hero-foot-item"><span>Session Max DD</span><strong id="kpiTodayDd" class="muted">₹0</strong></div>
+          </div>
+        </div>
+
+        <div class="hero-rail-grid">
+          <div class="card rail-card accent-blue">
+            <div class="rail-head"><span class="rail-lbl">Margin Deployed</span><span id="kpiUtilPct" class="pill pill-muted">0%</span></div>
+            <div id="kpiMargin" class="rail-val">₹0</div>
+            <div id="kpiMarginSub" class="rail-sub">Free usable: ₹47,500</div>
+            <div id="alertMargin" class="card-alert-chip hidden"></div>
+          </div>
+          <div class="card rail-card accent-green">
+            <div class="rail-head"><span class="rail-lbl">Open Positions</span><span id="kpiOpenCount" class="rail-count-pill">0 Open</span></div>
+            <div id="kpiOpenPnl" class="rail-pnl-big muted">₹0</div>
+            <div id="kpiOpenSub" class="rail-sub">Loading strategies…</div>
+          </div>
+          <div class="card rail-card accent-amber">
+            <div class="rail-head"><span class="rail-lbl">Rolling Daily SL (10%)</span></div>
+            <div id="kpiLossBuf" class="rail-val pos">₹5,000</div>
+            <div id="kpiLossBufSub" class="rail-sub">0% of ₹5,000 cap · Open Risk: ₹0 / ₹3,000</div>
+            <div class="sl-progress-track" title="Smooth SL / Open Risk utilization meter"><div id="slRiskFill" class="sl-progress-fill" style="width:0%"></div></div>
+            <div id="alertDailySl" class="card-alert-chip hidden"></div>
+          </div>
+          <div class="card rail-card" title="Win/Loss streak, next 8h funding settlement countdown, and time since last closed trade">
+            <div class="rail-head"><span class="rail-lbl">Desk Pulse &amp; Streak</span></div>
+            <div id="kpiCorr" class="rail-val">Even (0) · Next --</div>
+            <div id="kpiPulseSub" class="rail-sub">Last closed: — · 0 locks</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card crypto-telemetry-bar hidden">
+        <div class="cap-risk-grid">
+          <div class="cap-risk-item">
+            <div class="cap-risk-head"><span>Shared Pool Utilization</span><strong id="capBarMarginVal" class="num">₹0 / ₹47,500 (0%)</strong></div>
+            <div class="cap-bar-track"><div id="capBarMarginFill" class="cap-bar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="cap-risk-item">
+            <span>Effective Leverage</span>
+            <strong id="capBarLeverageVal" class="num">0.00x</strong>
+          </div>
+          <div class="cap-risk-item">
+            <div class="cap-risk-head"><span>Open Risk-at-Stop (60% Cap)</span><span id="capBarOpenRiskPill" class="pill pill-green">0%</span></div>
+            <strong id="capBarOpenRiskVal" class="num">₹0 / ₹3,000</strong>
+          </div>
+          <div class="cap-risk-item">
+            <span>Open Reward-at-Target</span>
+            <strong id="capBarOpenRewardVal" class="num pos">+₹0</strong>
+          </div>
+          <div class="cap-risk-item">
+            <span>Portfolio Weighted R:R</span>
+            <strong id="capBarPortfolioRr" class="num">—</strong>
+          </div>
+        </div>
+      </div>
+
+
+
+      <div class="card cmd-filter-bar" style="padding:10px 14px">
+        <div class="cmd-filter-row">
+          <div id="liveGroupPills" class="seg-group">
+            <button class="seg-btn active" data-lgroup="ALL" type="button">All (11)</button>
+            <button class="seg-btn" data-lgroup="CRYPTO" type="button">Crypto (8)</button>
+            <button class="seg-btn" data-lgroup="RWA_METALS" type="button">Metals &amp; RWA (3)</button>
+          </div>
+          <div id="liveTypePills" class="seg-group">
+            <button id="btnLtypeAll" class="seg-btn active" data-ltype="ALL" type="button">All Paper (11)</button>
+            <button id="btnLtypeFut" class="seg-btn" data-ltype="FUTURES" type="button">Futures (8)</button>
+            <button id="btnLtypeOpt" class="seg-btn" data-ltype="OPTIONS" type="button">Options (3)</button>
+          </div>
+          <span class="pill pill-muted">Click any strategy pill to toggle live · 00:00 UTC Rollover</span>
+        </div>
+      </div>
+
+      <div id="laneCardsGrid" class="lane-grid-4"></div>
+
+      <div id="openPosCard" class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Open Paper Positions</h3>
+            <span id="openPosBadge" class="pill pill-muted">0 open</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Contract &amp; Type</th>
+                <th>Instrument</th>
+                <th>Strategy</th>
+                <th class="num">Capital / Margin</th>
+                <th>Price &amp; Protection Rail</th>
+                <th class="num">R / MFE</th>
+                <th class="num">Funding (₹)</th>
+                <th class="num">Hold</th>
+                <th class="num">Unrealized</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="openPosBody">
+              <tr><td colspan="10" class="empty-cell">No open positions right now.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Market Radar (Live Microstructure)</h3>
+            <span id="radarCountPill" class="pill pill-muted">11 instruments</span>
+            <span id="alertRadar" class="card-alert-chip inline hidden"></span>
+          </div>
+        </div>
+        <div id="radarIndexGrid" class="radar-grid-4"></div>
+      </div>
+
+      <details id="telemetryDetails" class="card telemetry-details">
+        <summary class="telemetry-summary">
+          <div class="card-head-left">
+            <span class="telemetry-title">Details / Telemetry</span>
+            <span class="pill pill-muted">8h Funding Crowding · Options ATM Strikes</span>
+          </div>
+          <span id="telemetrySummaryMeta" class="telemetry-meta">Click to expand</span>
+        </summary>
+        <div class="telemetry-body">
+          <div class="card funding-strip-card">
+            <div class="funding-strip-head">
+              <div class="card-head-left">
+                <h3>8h Funding Crowding &amp; Settlement</h3>
+                <span id="fundingCountdownPill" class="pill pill-blue">Next: --:-- UTC</span>
+                <span id="fundingProjectedPill" class="pill pill-muted">Projected: ₹0</span>
+              </div>
+              <div id="fundingStripItems" class="funding-chips"></div>
+            </div>
+          </div>
+
+          <div class="card options-roll-card">
+            <div class="card-head" style="margin-bottom:8px">
+              <div class="card-head-left">
+                <h3>Options ATM Strikes &amp; 2h Roll Cutoff</h3>
+                <span class="pill pill-muted">BTC · ETH · XAUT</span>
+              </div>
+            </div>
+            <div id="optionsRollGrid" class="options-roll-grid"></div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- TAB 2: TRADE -->
+    <section id="tab-trades" class="tab-panel">
+      <div class="card cmd-filter-bar">
+        <div class="cmd-filter-row">
+          <div id="tradeRangePills" class="seg-group">
+            <button class="seg-btn active" data-range="ALL" type="button">Overall</button>
+            <button class="seg-btn" data-range="TODAY" type="button">Today (UTC)</button>
+            <button class="seg-btn" data-range="7D" type="button">7D</button>
+            <button class="seg-btn" data-range="30D" type="button">30D</button>
+          </div>
+          <div id="tradeGroupPills" class="seg-group">
+            <button class="seg-btn active" data-tgroup="ALL" type="button">All (11)</button>
+            <button class="seg-btn" data-tgroup="CRYPTO" type="button">Crypto (8)</button>
+            <button class="seg-btn" data-tgroup="RWA_METALS" type="button">Metals &amp; RWA (3)</button>
+          </div>
+          <div id="tradeTypePills" class="seg-group">
+            <button class="seg-btn active" data-ttype="ALL" type="button">All</button>
+            <button class="seg-btn" data-ttype="FUTURES" type="button">Futures</button>
+            <button class="seg-btn" data-ttype="OPTIONS" type="button">Options</button>
+          </div>
+          <div class="chip-group" id="tradeQuickViews">
+            <button class="chip-btn chip-all-trades" id="btnAllTrades" type="button" title="Reset narrow filters & scroll to all trade rows">All Trades</button>
+            <button class="chip-btn" data-qview="WIN" type="button">Winners</button>
+            <button class="chip-btn" data-qview="BIG_WIN" type="button">Big Winners</button>
+            <button class="chip-btn" data-qview="LOSS" type="button">Losers</button>
+            <button class="chip-btn" data-qview="HIGH_SLIP" type="button">Slip &gt;20bps</button>
+            <button class="chip-btn" id="btnSaveView" type="button">+ Save View</button>
+            <button class="chip-btn" id="btnResetTrades" type="button">Reset</button>
+            <a id="btnExportCsv" class="btn btn-sm btn-ghost" href="/api/trades.csv">Export CSV</a>
+          </div>
+        </div>
+        <div id="savedViewsStrip" class="saved-views-strip hidden"></div>
+      </div>
+
+      <div id="journalSummaryGrid" class="kpi-grid-4"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Performance by Instrument</h3>
+            <span id="perfMatrixSub" class="pill pill-muted">Click any instrument card to inspect its strategies</span>
+          </div>
+          <button id="btnPerfClear" class="btn btn-sm btn-ghost hidden" type="button">Clear Filter</button>
+        </div>
+        <div id="strategyDrilldownPanel" class="strat-drill-panel hidden"></div>
+        <div id="indexStrategyMatrix"></div>
+      </div>
+
+      <div id="journalLedgerCard" class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3 id="journalLedgerTitle">Paper Trades (Unified Buy &amp; Sell Ledger)</h3>
+            <span id="journalCountPill" class="pill pill-muted">0 trades</span>
+            <span class="pill pill-muted">1 row per trade · Click row for Forensics</span>
+          </div>
+          <div id="tradeBookModePills" class="seg-group">
+            <button class="seg-btn active" data-book="PAPER" type="button">Paper Trades</button>
+            <button class="seg-btn" data-book="SHADOW" type="button">Shadow (35S)</button>
+          </div>
+        </div>
+        <div id="shadowOpenStrip" class="shadow-open-strip hidden"></div>
+        <div class="table-wrap">
+          <table class="data-table single-line-trades">
+            <thead>
+              <tr>
+                <th>Entry -&gt; Exit (IST)</th>
+                <th>Contract · Side · Qty</th>
+                <th>Inst / Type</th>
+                <th>Strategy</th>
+                <th class="num">Entry -&gt; Exit ($)</th>
+                <th class="num">Hold</th>
+                <th class="num">Gross</th>
+                <th class="num">Fees / Fund</th>
+                <th class="num">Slip</th>
+                <th class="num">Net P&amp;L</th>
+                <th>Exit</th>
+              </tr>
+            </thead>
+            <tbody id="journalBody">
+              <tr><td colspan="11" class="empty-cell">No closed trades recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: DELTA (LIVE) -->
+    <section id="tab-mirror" class="tab-panel">
+      <div id="mirrorControlBar" class="card upstox-ctrl-bar accent-amber">
+        <div class="upstox-ctrl-left">
+          <div>
+            <div class="hero-lbl">Delta (Live) — Read-Only Wallet Monitor (Live Trading Locked)</div>
+            <div class="upstox-ctrl-status">
+              <span id="mirrorStatusPill" class="pill pill-amber">PAPER-ONLY LOCKED</span>
+              <span id="mirrorSyncNote" class="sub-cell">Paper-only mode active: live order execution is locked off. Wallet sync is read-only.</span>
+            </div>
+          </div>
+        </div>
+        <div class="upstox-ctrl-actions">
+          <button id="btnSyncDeltaFunds" class="btn btn-sm btn-ghost" type="button">Sync Wallet</button>
+          <button id="btnToggleDeltaMirror" class="btn btn-sm btn-ghost" type="button" disabled>Locked (Paper Only)</button>
+          <button id="btnPauseDesk" class="btn btn-sm btn-ghost" type="button">Pause Desk</button>
+          <button id="btnExitAllDelta" class="btn btn-sm btn-danger-subtle" type="button" disabled>Close All Delta Positions</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid-4">
+        <div class="card kpi-card accent-blue">
+          <div class="kpi-label">Delta Available Wallet</div>
+          <div id="deltaAvailMargin" class="kpi-value">₹0</div>
+          <div id="deltaKeyStatus" class="kpi-sub">API Keys: Not Configured (.env)</div>
+          <div id="deltaLastSyncSub" class="kpi-sub">Last synced: —</div>
+        </div>
+        <div class="card kpi-card accent-green">
+          <div class="kpi-label">Delta Usable Capital (95%)</div>
+          <div id="deltaUsableCap" class="kpi-value">₹0</div>
+          <div class="kpi-sub">Auto-calculated from live balance</div>
+        </div>
+        <div class="card kpi-card accent-amber">
+          <div class="kpi-label">Delta Daily SL (10%)</div>
+          <div id="deltaDailySl" class="kpi-value">₹0</div>
+          <div class="kpi-sub">Rolling 10% of live balance</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">Dynamic Lot Scale Ratio</div>
+          <div id="deltaScaleRatio" class="kpi-value">—</div>
+          <div class="kpi-sub">Delta Wallet / Paper Pool</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Open Delta Mirrored Positions</h3>
+            <span id="deltaOpenPill" class="pill pill-muted">0 open</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Contract</th>
+                <th>Instrument</th>
+                <th>Type</th>
+                <th>Strategy</th>
+                <th>Side</th>
+                <th class="num">Qty</th>
+                <th class="num">Avg Price</th>
+                <th class="num">Unrealized</th>
+              </tr>
+            </thead>
+            <tbody id="deltaOpenBody">
+              <tr><td colspan="8" class="empty-cell">No open Delta mirrored positions (paper-only mode active).</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Delta Live Mirror Order Log</h3>
+            <span id="deltaOrdersPill" class="pill pill-muted">0 orders</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Time (IST)</th>
+                <th>Broker Order ID</th>
+                <th>Contract</th>
+                <th>Type</th>
+                <th>Strategy</th>
+                <th>Side</th>
+                <th class="num">Qty (Scale)</th>
+                <th>Status</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="deltaOrdersBody">
+              <tr><td colspan="9" class="empty-cell">No Delta mirror orders recorded yet. Mirror is paused by default.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: ANALYTICS -->
+    <section id="tab-analytics" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Per-Instrument Quant Diagnostics (What&#39;s Working · Not Working · Harming Us)</h3>
+            <div id="instDiagSummaryPills" class="chip-group"></div>
+          </div>
+          <span class="pill pill-muted">11 Instruments · Live Edge, Fee Drag, Exit Bleed &amp; Gate Choke</span>
+        </div>
+        <div id="instDiagCards" class="diag-cards-grid"></div>
+      </div>
+
+      <div class="settings-grid-2">
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div class="card-head-left">
+              <h3>4-Hour Block &times; Weekday Expectancy Heatmap</h3>
+              <span class="pill pill-muted">24/7 UTC Blocks</span>
+            </div>
+          </div>
+          <div id="hourWeekdayHeatmap" class="heatmap-wrap"></div>
+        </div>
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div class="card-head-left">
+              <h3>Daily UTC Session P&amp;L Calendar</h3>
+              <span class="pill pill-muted">Click any day to filter Paper Trades</span>
+            </div>
+          </div>
+          <div id="dailyCalendarHeatmap" class="cal-grid"></div>
+        </div>
+      </div>
+
+      <div class="settings-grid-2">
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div class="card-head-left">
+              <h3>Exit-Reason P&amp;L Attribution</h3>
+              <span class="pill pill-muted">Net P&amp;L &amp; Win% by Exit</span>
+            </div>
+          </div>
+          <div id="exitAttrBars" class="attr-bars"></div>
+        </div>
+        <div class="card" style="margin-bottom:0">
+          <div class="card-head">
+            <div class="card-head-left">
+              <h3>Slippage Distribution (bps)</h3>
+              <span class="pill pill-muted">L2 Book Sweep Quality</span>
+            </div>
+          </div>
+          <div id="slippageDistBars" class="attr-bars"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Filter Gate Funnel &amp; Choke Detector</h3>
+            <span id="gateSummaryPill" class="pill pill-muted">0 signals</span>
+            <span id="ghostSummaryPill" class="pill pill-muted">0 choked</span>
+          </div>
+          <div id="gateRangeFilter" class="seg-group">
+            <button class="seg-btn active" data-grange="ALL" type="button">All</button>
+            <button class="seg-btn" data-grange="TODAY" type="button">Today (UTC)</button>
+            <button class="seg-btn" data-grange="7D" type="button">7D</button>
+          </div>
+        </div>
+        <div id="gateIndexGrid" class="lane-grid-4" style="margin-bottom:14px"></div>
+        <div class="settings-grid-2" style="margin-bottom:0">
+          <div>
+            <div class="lab-subhead">Top Block Reasons</div>
+            <div id="gateReasonsBars" class="attr-bars"></div>
+          </div>
+          <div>
+            <div class="lab-subhead">Strategy Gate Pass / Block Breakdown</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Strategy</th>
+                    <th class="num">Pass</th>
+                    <th class="num">Block</th>
+                    <th class="num">Block %</th>
+                    <th>Top Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="gateStrategyBody">
+                  <tr><td colspan="5" class="empty-cell">No gate evaluations recorded yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="riskBlockLogbookCard" class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Risk Block Logbook</h3>
+            <span id="riskBlockLogCount" class="pill pill-muted">0 blocks</span>
+          </div>
+          <span class="pill pill-muted">Full end-of-day audit trail of silent risk gate blocks</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Time (IST)</th>
+                <th>Instrument</th>
+                <th>Strategy</th>
+                <th>Side</th>
+                <th class="num">Ref Price</th>
+                <th class="num">Spread</th>
+                <th>Block Reason</th>
+              </tr>
+            </thead>
+            <tbody id="riskBlockLogBody">
+              <tr><td colspan="7" class="empty-cell">No risk blocks logged in this window.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Funding Crowding &amp; Perp-vs-Spot Basis (11 Instruments)</h3>
+            <span id="analyticsFundingCountdown" class="pill pill-blue">Next 8h Settlement: --:-- UTC</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Instrument</th>
+                <th class="num">8h Funding Rate</th>
+                <th class="num">Annualized APR</th>
+                <th class="num">Perp-Spot Basis</th>
+                <th>Crowding Regime</th>
+              </tr>
+            </thead>
+            <tbody id="analyticsFundingBody">
+              <tr><td colspan="5" class="empty-cell">Loading live funding rates...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Edge Explorer</h3>
+            <div id="edgeDimTabs" class="seg-group">
+              <button class="seg-btn active" data-dim="by_strategy" type="button">By Strategy</button>
+              <button class="seg-btn" data-dim="by_type" type="button">By Type (Fut/Opt)</button>
+              <button class="seg-btn" data-dim="by_exit" type="button">By Exit</button>
+              <button class="seg-btn" data-dim="by_hour" type="button">By UTC Hour</button>
+            </div>
+          </div>
+          <select id="edgeInstrumentFilter" class="wb-select" style="min-width:150px" aria-label="Filter Edge Explorer by instrument">
+            <option value="ALL">All Instruments (11)</option>
+            <option value="BTC">BTC</option>
+            <option value="ETH">ETH</option>
+            <option value="SOL">SOL</option>
+            <option value="XRP">XRP</option>
+            <option value="DOGE">DOGE</option>
+            <option value="ZEC">ZEC</option>
+            <option value="LTC">LTC</option>
+            <option value="AAVE">AAVE</option>
+            <option value="XAUT">XAUT (Gold)</option>
+            <option value="SLVON">SLVON (Silver)</option>
+            <option value="CRUDE">CRUDE (Oil)</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th class="num">Trades</th>
+                <th class="num">Share %</th>
+                <th class="num">Win %</th>
+                <th class="num">Profit Factor</th>
+                <th class="num">Expectancy</th>
+                <th class="num">Avg Slip (bps)</th>
+                <th class="num">Net P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="edgeBody">
+              <tr><td colspan="8" class="empty-cell">No closed trades to slice yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Strategy Cartridges &amp; ExitPlans (Paper &amp; Shadow)</h3>
+            <span id="cartridgeCountPill" class="pill pill-muted">Loading cartridges…</span>
+            <span id="shadowCountPill" class="pill pill-muted">0 Shadow</span>
+          </div>
+          <button id="btnReconcilePlugins" class="btn btn-sm btn-ghost" type="button">Reconcile Plugins</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Strategy</th>
+                <th>Instrument</th>
+                <th>Type</th>
+                <th>Risk Group</th>
+                <th>Status</th>
+                <th>Live Telemetry</th>
+                <th class="num">SL %</th>
+                <th class="num">Target %</th>
+                <th class="num">Trail Act / Step</th>
+                <th class="num">Max Hold</th>
+                <th class="num">Max Spread</th>
+              </tr>
+            </thead>
+            <tbody id="exitPlanBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: SETTINGS -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="settings-grid-2">
+        <div class="card card-muted-hover" style="margin-bottom:0">
+          <div class="card-head"><h3>Rolling Pool &amp; 24/7 Risk Guardrails</h3></div>
+          <div id="policyGrid" class="kv-grid"></div>
+        </div>
+        <div class="card card-muted-hover" style="margin-bottom:0">
+          <div class="card-head"><h3>Delta Exchange India Fee Schedules</h3></div>
+          <div id="feeScheduleGrid" class="kv-grid-2"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>Desk Logs (Tail)</h3>
+            <span id="logsMetaPill" class="pill pill-muted">com.raj.crypto-v2.desk.err.log</span>
+          </div>
+          <button id="btnRefreshLogs" class="btn btn-sm btn-ghost" type="button">Refresh Logs</button>
+        </div>
+        <pre id="deskLogsBox" class="log-box">Click Refresh Logs or open Settings to inspect recent desk logs.</pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Trade Forensics Drawer -->
+  <div id="drawerBackdrop" class="backdrop hidden"></div>
+  <aside id="tradeDrawer" class="drawer hidden">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawerTitle" style="margin:0;font-size:15px">Trade Forensics</h3>
+        <div id="drawerSub" class="sub-cell"></div>
+      </div>
+      <button id="btnCloseDrawer" class="btn btn-sm btn-ghost" type="button">Close (Esc)</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Cmd+K Command Palette -->
+  <div id="cmdBackdrop" class="cmd-backdrop hidden">
+    <div class="cmd-modal">
+      <input id="cmdInput" class="cmd-input" type="text" placeholder="Jump to tab, filter by instrument, or open recent trade..." />
+      <div id="cmdResults" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <!-- Structural Safety Confirmation Modal -->
+  <div id="safetyBackdrop" class="cmd-backdrop hidden">
+    <div class="safety-modal" role="dialog" aria-modal="true" aria-labelledby="safetyTitle">
+      <div class="safety-head">
+        <div>
+          <div id="safetyBadge" class="pill pill-red">Safety Confirmation</div>
+          <h3 id="safetyTitle">Confirm Action</h3>
+        </div>
+        <button id="btnSafetyClose" class="btn btn-sm btn-ghost" type="button">Esc</button>
+      </div>
+      <p id="safetySub" class="safety-sub"></p>
+      <div id="safetyFacts" class="safety-facts"></div>
+      <div class="safety-actions">
+        <button id="btnSafetyCancel" class="btn btn-sm btn-ghost" type="button">Cancel</button>
+        <button id="btnSafetyConfirm" class="btn btn-sm btn-danger-subtle" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Automatic Feed Disconnection Popup (hidden whenever live feed is healthy) -->
+  <div id="feedAlertPopup" class="digest-popup feed-alert-popup hidden" role="alert" aria-live="assertive">
+    <div class="digest-popup-head">
+      <div class="digest-popup-title-wrap">
+        <span class="pill pill-red">! Feed Disconnected</span>
+      </div>
+      <button id="btnFeedAlertDismiss" class="btn btn-sm btn-ghost" type="button" title="Dismiss feed alert">Dismiss</button>
+    </div>
+    <div id="feedAlertTitle" class="digest-popup-title">Market Feed Interrupted</div>
+    <p id="feedAlertBody" class="digest-popup-body">Live Delta market stream is currently not receiving updates.</p>
+    <div class="digest-popup-actions">
+      <button id="btnFeedAlertRestart" class="btn btn-sm btn-danger-subtle" type="button">Restart Desk</button>
+    </div>
+  </div>
+
+  <!-- Automatic 24h EOD Quant Digest Popup Notification -->
+  <div id="digestPopupCard" class="digest-popup hidden" role="dialog" aria-label="New 24h EOD Quant Digest">
+    <div class="digest-popup-head">
+      <div class="digest-popup-title-wrap">
+        <span class="pill pill-blue">New 24h EOD Digest</span>
+        <span id="digestPopupOpsPill" class="pill pill-green">Ops: System Clean</span>
+      </div>
+      <button id="btnDigestPopupDismiss" class="btn btn-sm btn-ghost" type="button" title="Dismiss popup">Dismiss</button>
+    </div>
+    <div id="digestPopupTitle" class="digest-popup-title">24h EOD Quant Digest Ready</div>
+    <p id="digestPopupBody" class="digest-popup-body"></p>
+    <div class="digest-popup-actions">
+      <button id="btnDigestPopupOpen" class="btn btn-sm btn-primary" type="button">Open Digest</button>
+    </div>
+  </div>
+
+  <!-- Institutional 24h EOD Quant Digest Reader Modal -->
+  <div id="digestBackdrop" class="cmd-backdrop hidden">
+    <div id="digestModal" class="digest-modal" role="dialog" aria-modal="true" aria-labelledby="digestModalTitle">
+      <div class="digest-modal-head">
+        <div class="digest-modal-title-block">
+          <div class="digest-modal-kicker">Crypto v2 · 24-Hour Solo-Retail Quant Brief</div>
+          <h3 id="digestModalTitle">Past 24 Hours Desk Review</h3>
+        </div>
+        <div class="digest-modal-controls">
+          <select id="digestSelect" class="wb-select digest-select" aria-label="Select archived digest"></select>
+          <button id="btnDigestGenerate" class="btn btn-sm btn-primary" type="button">Refresh 24h</button>
+          <button id="btnDigestCopyMd" class="btn btn-sm btn-ghost" type="button" title="Copy Markdown digest">Copy MD</button>
+          <button id="btnDigestToggleForensics" class="btn btn-sm btn-ghost" type="button">Expand Forensics</button>
+          <button id="btnDigestClose" class="btn btn-sm btn-ghost" type="button">Close</button>
+          <button id="btnDigestCloseX" class="digest-close-x" type="button" title="Close digest (Esc)" aria-label="Close digest">&times;</button>
+        </div>
+      </div>
+      <nav id="digestJumpNav" class="digest-jump-nav" aria-label="Digest sections">
+        <button class="digest-jump-btn active" data-jump="qdSecVerdict" type="button">Verdict</button>
+        <button class="digest-jump-btn" data-jump="qdSecActions" type="button">Action Plan</button>
+        <button class="digest-jump-btn" data-jump="qdSecSpotlight" type="button">Best &amp; Worst</button>
+        <button class="digest-jump-btn" data-jump="qdSecAttribution" type="button">Attribution</button>
+        <button class="digest-jump-btn" data-jump="qdSecForensics" type="button">Forensics</button>
+      </nav>
+      <div id="digestModalBody" class="digest-modal-body">
+        <div class="empty-cell">Loading 24h EOD Quant Digest...</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastBox" class="toast hidden"></div>
+  <script src="/static/charts.js"></script>
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>

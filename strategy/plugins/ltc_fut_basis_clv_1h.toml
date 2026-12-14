@@ -1,0 +1,35 @@
+strategy_id = "ltc_fut_basis_clv_1h"
+underlying = "LTC"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = true
+lifecycle_state = "SHADOW"
+strike_spec = "PERP"
+timeframes_sec = [3600]
+needs_book = true
+risk_group = "CRYPTO_BETA"
+
+[params]
+timeframe_sec = 3600
+basis_lookback = 72
+zscore_entry = 1.1
+min_abs_basis_bps = 5.0
+clv_ema_period = 4
+clv_thresh = 0.10
+cooldown_bars = 3
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 1
+allowed_directions = "SHORT"
+order_type = "MAKER"
+size_mult = 1.0
+btc_gate = "AUTO"
+
+[exit_plan]
+sl_pct = 0.01784
+target_pct = 0.04282
+trail_activate_pct = 0.01054
+trail_step_pct = 0.00527
+max_hold_min = 1200
+max_spread_bps = 15.0
+min_top_book_qty = 150

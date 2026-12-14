@@ -1,0 +1,4 @@
+underlying,spot,atm_prem,med_spread_pct,med_iv_pct,opt_jump_on_1pct_spike,daily_theta_decay_pct,total_oi_usd
+BTC,47733.7,2253.76,0.89,61.4,+11.0%,-3.9%/day,472111438.0
+ETH,1460.78,29.12,1.72,58.1,+27.2%,-18.5%/day,91359111.0
+XAUT,3711.09,41.3,2.42,23.9,+50.8%,-9.7%/day,7748138.0

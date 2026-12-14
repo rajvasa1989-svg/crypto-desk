@@ -1,0 +1,33 @@
+strategy_id = "xaut_fut_trend_breakout"
+underlying = "XAUT"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = false
+lifecycle_state = "PAPER"
+strike_spec = "PERP"
+timeframes_sec = [900]
+needs_book = true
+risk_group = "METALS"
+
+[params]
+timeframe_sec = 900
+fast_ema = 8
+slow_ema = 21
+breakout_lookback = 12
+min_atr_pct = 0.0006
+max_funding_abs = 0.0005
+cooldown_bars = 2
+session_start_utc = 1
+session_end_utc = 20
+allow_weekends = 0
+order_type = "MAKER"
+size_mult = 1.0
+
+[exit_plan]
+sl_pct = 0.00550
+target_pct = 0.01320
+trail_activate_pct = 0.00325
+trail_step_pct = 0.00162
+max_hold_min = 300
+max_spread_bps = 10.0
+min_top_book_qty = 250

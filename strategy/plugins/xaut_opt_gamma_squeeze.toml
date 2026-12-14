@@ -1,0 +1,31 @@
+strategy_id = "xaut_opt_gamma_squeeze"
+underlying = "XAUT"
+instrument_type = "OPTIONS"
+entry_class = "StrategyImpl"
+enabled = false
+lifecycle_state = "PAPER"
+strike_spec = "ATM"
+timeframes_sec = [300]
+needs_book = true
+risk_group = "METALS"
+
+[params]
+timeframe_sec = 300
+bb_period = 24
+squeeze_bw_max = 0.0176
+band_mult = 1.8
+squeeze_expiry_bars = 8
+cooldown_bars = 5
+session_start_utc = 1
+session_end_utc = 20
+allow_weekends = 0
+size_mult = 0.5
+
+[exit_plan]
+sl_pct = 0.2184
+target_pct = 0.4586
+trail_activate_pct = 0.1966
+trail_step_pct = 0.0917
+max_hold_min = 120
+max_spread_bps = 220.0
+min_top_book_qty = 5

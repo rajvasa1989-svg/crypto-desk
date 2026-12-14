@@ -1,0 +1,35 @@
+strategy_id = "doge_fut_funding_clv_1h"
+underlying = "DOGE"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = true
+lifecycle_state = "PAPER"
+strike_spec = "PERP"
+timeframes_sec = [3600]
+needs_book = true
+risk_group = "CRYPTO_BETA"
+
+[params]
+timeframe_sec = 3600
+funding_lookback = 48
+zscore_entry = 2.0
+min_abs_funding = 0.00020
+clv_ema_period = 4
+clv_thresh = 0.15
+cooldown_bars = 3
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 1
+allowed_directions = "SHORT"
+order_type = "MAKER"
+size_mult = 1.0
+btc_gate = "BTC_TREND_ALIGN"
+
+[exit_plan]
+sl_pct = 0.01958
+target_pct = 0.04699
+trail_activate_pct = 0.01157
+trail_step_pct = 0.00578
+max_hold_min = 1200
+max_spread_bps = 15.0
+min_top_book_qty = 200

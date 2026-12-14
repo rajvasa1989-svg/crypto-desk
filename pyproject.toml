@@ -1,0 +1,35 @@
+[project]
+name = "crypto-desk"
+version = "0.1.0"
+description = "24/7 0-cycle DAG automated paper & live-mirror trading desk for Delta Exchange India (Crypto Futures/Options + Gold/Silver/Crude RWAs)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb",
+    "fastapi",
+    "granian",
+    "httpx",
+    "msgspec",
+    "numba",
+    "numpy",
+    "pyarrow",
+    "websockets",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["snapshots", "research"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

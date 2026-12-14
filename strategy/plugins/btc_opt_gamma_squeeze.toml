@@ -1,0 +1,35 @@
+strategy_id = "btc_opt_gamma_squeeze"
+underlying = "BTC"
+instrument_type = "OPTIONS"
+entry_class = "StrategyImpl"
+enabled = false
+lifecycle_state = "PAPER"
+strike_spec = "ATM"
+timeframes_sec = [900]
+needs_book = true
+risk_group = "CRYPTO_BETA"
+
+[params]
+timeframe_sec = 900
+bb_period = 20
+squeeze_bw_max = 0.028
+band_mult = 1.5
+squeeze_expiry_bars = 6
+min_vol_mult = 1.35
+min_body_atr = 0.45
+max_opposing_obi = 0.45
+cooldown_bars = 3
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 0
+size_mult = 0.5
+
+[exit_plan]
+sl_pct = 0.3500
+target_pct = 0.7350
+trail_activate_pct = 0.3150
+trail_step_pct = 0.1470
+auto_be_r = 0.90
+max_hold_min = 240
+max_spread_bps = 150.0
+min_top_book_qty = 5
