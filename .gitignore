@@ -6,6 +6,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .env
+AGENTS.md
+research/
 data/
 cache/
 logs/
