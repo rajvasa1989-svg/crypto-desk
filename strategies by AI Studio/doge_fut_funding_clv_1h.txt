@@ -1,0 +1,56 @@
+import { defineCartridge } from "../archetypes";
+import type { StrategyCartridge } from "../types";
+
+const cartridge: StrategyCartridge = defineCartridge({
+  "id": "doge_fut_funding_clv_1h",
+  "displayName": "DOGE Futures - Funding CLV 1h",
+  "mode": "PAPER",
+  "instrumentType": "FUTURES",
+  "underlying": "DOGE",
+  "archetype": "funding_clv",
+  "timeframesSec": [
+    3600
+  ],
+  "utcWakeWindow": {
+    "startHourUtc": 0,
+    "endHourUtc": 24
+  },
+  "allowWeekends": true,
+  "allowedDirections": [
+    "SELL"
+  ],
+  "orderType": "LIMIT",
+  "strikeSpec": "PERP",
+  "defaultEnabled": true,
+  "warmupBars": 25,
+  "riskProfile": {
+    "maxRiskPct": 0.02,
+    "stopLossPct": 0.01958,
+    "targetPct": 0.04699,
+    "atrSlMult": 1.5,
+    "atrTpMult": 3,
+    "trailActivationR": 0.59,
+    "trailDistancePct": 0.00578,
+    "maxHoldMinutes": 1200,
+    "minExpectedRR": 2.4
+  },
+  "params": {
+    "timeframe_sec": 3600,
+    "funding_lookback": 48,
+    "zscore_entry": 2,
+    "min_abs_funding": 0.0002,
+    "clv_ema_period": 4,
+    "clv_thresh": 0.15,
+    "cooldown_bars": 3,
+    "session_start_utc": 0,
+    "session_end_utc": 24,
+    "allow_weekends": 1,
+    "allowed_directions": "SHORT",
+    "order_type": "MAKER",
+    "size_mult": 1,
+    "btc_gate": "BTC_TREND_ALIGN"
+  },
+  "bounds": {}
+});
+
+export default cartridge;

@@ -27,10 +27,15 @@ from core.models import Candle, ExitPlan, Signal
 from execution.paper_broker import calculate_delta_charges, compute_funding_payment_inr
 from feed.delta_resolver import DeltaProductResolver
 from strategy.plugins._engines import (
+    FuturesBasisSnapbackStrategy,
     FuturesBasisSpotFadeStrategy,
+    FuturesClimaxSpikeFadeStrategy,
     FuturesFakeoutTrapStrategy,
     FuturesFundingCLVFadeStrategy,
     FuturesInsideBarBreakoutStrategy,
+    FuturesLiqFlushSpringboardStrategy,
+    FuturesMondayLowVolTrapStrategy,
+    FuturesOILeverageMomentumStrategy,
     FuturesOIMomentumBuildStrategy,
     FuturesTrendBreakoutStrategy,
     FuturesTrendPullbackStrategy,
@@ -47,6 +52,11 @@ ROOT_DIR = Path(__file__).resolve().parent
 CACHE_DIR = ROOT_DIR / "cache" / "backtest_candles"
 
 ENGINE_MAP: dict[str, type[Any]] = {
+    "btc_fut_monday_lowvol_trap_4h": FuturesMondayLowVolTrapStrategy,
+    "sol_fut_basis_snapback_1h": FuturesBasisSnapbackStrategy,
+    "eth_fut_oi_leverage_momentum_4h": FuturesOILeverageMomentumStrategy,
+    "btc_fut_liq_flush_springboard_1h": FuturesLiqFlushSpringboardStrategy,
+    "sol_fut_climax_spike_fade_5m": FuturesClimaxSpikeFadeStrategy,
     "btc_fut_inside_bar_4h": FuturesInsideBarBreakoutStrategy,
     "eth_fut_inside_bar_4h": FuturesInsideBarBreakoutStrategy,
     "slvon_fut_fakeout_trap_2h": FuturesFakeoutTrapStrategy,
@@ -57,6 +67,8 @@ ENGINE_MAP: dict[str, type[Any]] = {
     "btc_opt_iron_condor_24h": OptionsIronCondorStrategy,
     "eth_opt_iron_condor_24h": OptionsIronCondorStrategy,
     "xaut_opt_iron_condor_24h": OptionsIronCondorStrategy,
+    "btc_fut_trend_breakout_sh_tight": FuturesTrendBreakoutStrategy,
+    "eth_fut_trend_breakout_sh_v1": FuturesTrendBreakoutStrategy,
     "btc_fut_trend_breakout": FuturesTrendBreakoutStrategy,
     "btc_fut_vwap_reversion": FuturesVWAPMeanReversionStrategy,
     "btc_opt_gamma_squeeze": OptionsSqueezeBreakoutStrategy,

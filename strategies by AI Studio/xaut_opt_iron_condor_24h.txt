@@ -1,0 +1,57 @@
+import { defineCartridge } from "../archetypes";
+import type { StrategyCartridge } from "../types";
+
+const cartridge: StrategyCartridge = defineCartridge({
+  "id": "xaut_opt_iron_condor_24h",
+  "displayName": "XAUT Options - Iron Condor 24h",
+  "mode": "SHADOW",
+  "instrumentType": "OPTIONS",
+  "underlying": "XAUT",
+  "archetype": "opt_iron_condor_24h",
+  "timeframesSec": [
+    3600
+  ],
+  "utcWakeWindow": {
+    "startHourUtc": 1,
+    "endHourUtc": 20
+  },
+  "allowWeekends": false,
+  "allowedDirections": [
+    "SELL"
+  ],
+  "orderType": "LIMIT",
+  "strikeSpec": "ATM",
+  "defaultEnabled": true,
+  "warmupBars": 20,
+  "riskProfile": {
+    "maxRiskPct": 0.015,
+    "stopLossPct": 0.35,
+    "targetPct": 0.735,
+    "trailActivationR": 0.9,
+    "trailDistancePct": 0.147,
+    "maxHoldMinutes": 480,
+    "minExpectedRR": 2.1
+  },
+  "params": {
+    "timeframe_sec": 3600,
+    "entry_mode": "LOW_VOL_SQUEEZE",
+    "min_vrp_ratio": 1.05,
+    "bb_period": 20,
+    "squeeze_bw_max": 0.025,
+    "max_trend_gap_pct": 0.008,
+    "expiry_hour_utc": 12,
+    "no_entry_before_expiry_hours": 2,
+    "min_dte_hours": 2,
+    "cooldown_bars": 6,
+    "session_start_utc": 1,
+    "session_end_utc": 20,
+    "allow_weekends": 0,
+    "allowed_directions": "SHORT",
+    "order_type": "MAKER",
+    "size_mult": 1,
+    "btc_gate": "NONE"
+  },
+  "bounds": {}
+});
+
+export default cartridge;

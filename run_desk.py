@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import logging
 import os
 import signal
+import subprocess
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from granian import Granian
 from granian.constants import Interfaces
 
 from config import DEFAULT_DASHBOARD_HOST, DEFAULT_DASHBOARD_PORT, ROOT_DIR, load_settings
+from core.utils import acquire_exclusive_lock
 from daemon import CryptoDeskDaemon
 from dashboard.app import create_app
 
@@ -27,34 +29,70 @@ logging.basicConfig(
 
 
 def _acquire_desk_lock(data_dir: Path) -> IO[str]:
-    """Acquire an exclusive non-blocking lock so only one desk worker accesses SQLite at a time."""
-    data_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = data_dir / ".run_desk.lock"
-    handle = lock_path.open("a+", encoding="utf-8")
+    """Acquire an exclusive non-blocking supervisor lock so only one supervisor spawns a worker."""
+    return acquire_exclusive_lock(Path(data_dir) / ".run_desk.lock", record_pid=True)
+
+
+def _is_desk_worker_pid(pid: int) -> bool:
+    """Verify PID still belongs to a desk/granian Python process before signaling (prevents PID-reuse kill)."""
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        handle.close()
-        raise RuntimeError(f"Another CryptoDesk instance already holds {lock_path}") from exc
-    return handle
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        cmd = (res.stdout or "").strip().lower()
+        return bool(cmd) and (
+            any(tok in cmd for tok in ("run_desk", "granian", "cryptodeskdaemon"))
+            or ("python" in cmd and ("/crypto/.venv/" in cmd or "multiprocessing.spawn" in cmd))
+        )
+    except Exception:
+        return False
+
+
+def _terminate_stale_engine(data_dir: Path, wait_sec: float = 3.0) -> None:
+    """Terminate an orphaned worker still holding `data/.engine.lock` before spawning a new worker."""
+    engine_lock = Path(data_dir) / ".engine.lock"
+    if not engine_lock.is_file():
+        return
+    try:
+        probe = acquire_exclusive_lock(engine_lock, record_pid=False)
+        probe.close()
+        return
+    except RuntimeError:
+        pass
+    try:
+        raw_pid = engine_lock.read_text(encoding="utf-8").strip()
+        stale_pid = int(raw_pid) if raw_pid else 0
+    except (OSError, ValueError):
+        stale_pid = 0
+    if stale_pid <= 1 or stale_pid == os.getpid():
+        return
+    if not _is_desk_worker_pid(stale_pid):
+        logging.warning("Skipping stale lock PID %d (process cmdline is not a desk worker)", stale_pid)
+        return
+    logging.warning("Terminating stale engine worker PID %d still holding %s", stale_pid, engine_lock)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(stale_pid, sig)
+        except OSError:
+            return
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            try:
+                os.kill(stale_pid, 0)
+            except OSError:
+                return
+            time.sleep(0.1)
 
 
 def build_desk_asgi_app() -> FastAPI:
     """Granian ASGI factory hosting both the 24/7 Delta engine and Port 8503 cockpit."""
     settings = load_settings()
-    supervisor_holds_lock = (
-        os.getppid() > 1
-        and os.getenv("CRYPTO_DESK_LOCK_HELD_BY_SUPERVISOR") == str(os.getppid())
-    )
-    lock_handle: IO[str] | None = (
-        None if supervisor_holds_lock else _acquire_desk_lock(Path(settings.data_dir or ROOT_DIR / "data"))
-    )
-    try:
-        daemon = CryptoDeskDaemon(settings=settings)
-    except Exception:
-        if lock_handle is not None:
-            lock_handle.close()
-        raise
+    daemon = CryptoDeskDaemon(settings=settings)
+    daemon.acquire_engine_lock()
 
     def handle_command(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
         if cmd != "restart_desk":
@@ -72,6 +110,25 @@ def build_desk_asgi_app() -> FastAPI:
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         engine_task = asyncio.create_task(daemon.run_forever())
+
+        def _on_engine_exit(task: asyncio.Task[Any]) -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logging.critical("Fatal CryptoDeskDaemon engine crash; triggering supervisor shutdown", exc_info=exc)
+            else:
+                logging.critical("CryptoDeskDaemon.run_forever() exited unexpectedly; triggering supervisor shutdown")
+            target_pid = os.getpid()
+            parent = os.getppid()
+            if parent > 1 and os.getenv("CRYPTO_GRANIAN_SUPERVISOR") == str(parent):
+                target_pid = parent
+            try:
+                os.kill(target_pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+        engine_task.add_done_callback(_on_engine_exit)
         try:
             yield
         finally:
@@ -81,8 +138,7 @@ def build_desk_asgi_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             finally:
-                if lock_handle is not None:
-                    lock_handle.close()
+                daemon.release_engine_lock()
 
     return create_app(
         daemon.store,
@@ -97,9 +153,10 @@ def run_desk_main() -> None:
     settings = load_settings()
     host = settings.dashboard_host or DEFAULT_DASHBOARD_HOST
     port = int(settings.dashboard_port or DEFAULT_DASHBOARD_PORT)
-    lock_handle = _acquire_desk_lock(Path(settings.data_dir or ROOT_DIR / "data"))
+    data_dir = Path(settings.data_dir or ROOT_DIR / "data")
+    lock_handle = _acquire_desk_lock(data_dir)
     try:
-        os.environ["CRYPTO_DESK_LOCK_HELD_BY_SUPERVISOR"] = str(os.getpid())
+        _terminate_stale_engine(data_dir)
         if os.getenv("XPC_SERVICE_NAME") == "com.raj.crypto-v2.desk":
             os.environ["CRYPTO_GRANIAN_SUPERVISOR"] = str(os.getpid())
         server = Granian(
@@ -108,6 +165,7 @@ def run_desk_main() -> None:
             port=port,
             interface=Interfaces.ASGI,
             factory=True,
+            workers=1,
             workers_kill_timeout=12,
         )
         server.serve()

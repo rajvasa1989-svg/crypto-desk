@@ -1,0 +1,57 @@
+import { defineCartridge } from "../archetypes";
+import type { StrategyCartridge } from "../types";
+
+const cartridge: StrategyCartridge = defineCartridge({
+  "id": "ltc_fut_basis_clv_1h",
+  "displayName": "LTC Futures - Basis CLV 1h",
+  "mode": "SHADOW",
+  "instrumentType": "FUTURES",
+  "underlying": "LTC",
+  "archetype": "basis_clv",
+  "timeframesSec": [
+    3600
+  ],
+  "utcWakeWindow": {
+    "startHourUtc": 0,
+    "endHourUtc": 24
+  },
+  "allowWeekends": true,
+  "allowedDirections": [
+    "SELL"
+  ],
+  "orderType": "LIMIT",
+  "strikeSpec": "PERP",
+  "parentStrategyId": "ltc_fut_vwap_reversion",
+  "defaultEnabled": true,
+  "warmupBars": 60,
+  "riskProfile": {
+    "maxRiskPct": 0.02,
+    "stopLossPct": 0.01784,
+    "targetPct": 0.04282,
+    "atrSlMult": 1.5,
+    "atrTpMult": 3,
+    "trailActivationR": 0.59,
+    "trailDistancePct": 0.00527,
+    "maxHoldMinutes": 1200,
+    "minExpectedRR": 2.4
+  },
+  "params": {
+    "timeframe_sec": 3600,
+    "basis_lookback": 72,
+    "zscore_entry": 1.1,
+    "min_abs_basis_bps": 5,
+    "clv_ema_period": 4,
+    "clv_thresh": 0.1,
+    "cooldown_bars": 3,
+    "session_start_utc": 0,
+    "session_end_utc": 24,
+    "allow_weekends": 1,
+    "allowed_directions": "SHORT",
+    "order_type": "MAKER",
+    "size_mult": 1,
+    "btc_gate": "AUTO"
+  },
+  "bounds": {}
+});
+
+export default cartridge;

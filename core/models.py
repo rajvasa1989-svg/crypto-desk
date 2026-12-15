@@ -43,6 +43,8 @@ class ExitPlan(msgspec.Struct, frozen=True):
     max_spread_bps: float | None = None
     auto_be_r: float | None = None
     min_top_book_qty: int | None = None
+    partial_tp_r: float | None = None
+    partial_tp_frac: float | None = None
 
 
 class Tick(msgspec.Struct, frozen=True):
@@ -144,6 +146,7 @@ class Position(msgspec.Struct):
     entry_order_id: str = ""
     entry_context_json: str = ""
     exit_plan: ExitPlan | None = None
+    partial_taken: bool = False
 
 
 class Trade(msgspec.Struct, frozen=True):

@@ -316,15 +316,43 @@ class PaperBroker:
     ) -> Order:
         exit_side = "SELL" if side.upper() == "BUY" else "BUY"
         band_pct = spec.price_band_pct if (spec is not None and spec.price_band_pct > 0.0) else None
-        fill_px, slip_bps = sweep_orderbook(
-            side=exit_side,
-            qty=qty,
-            ref_price=ref_price,
-            book=book,
-            fallback_slippage_bps=2.0 if is_maker else self.fallback_slippage_bps,
-            now_ts_ms=ts_ms,
-            price_band_pct=band_pct,
-        )
+        if is_maker:
+            is_buy_exit = exit_side == "BUY"
+            book_fresh = book is not None and (book.ts_ms <= 0 or (ts_ms - book.ts_ms) <= 15_000)
+            if book_fresh and book is not None:
+                passive_px = (
+                    book.bid_prices[0]
+                    if (is_buy_exit and book.bid_prices and book.bid_prices[0] > 0.0)
+                    else (
+                        book.ask_prices[0]
+                        if (not is_buy_exit and book.ask_prices and book.ask_prices[0] > 0.0)
+                        else ref_price
+                    )
+                )
+            else:
+                passive_px = ref_price
+            adverse_bps = 1.5
+            fill_px = passive_px * (
+                1.0 + adverse_bps / 10_000.0 if is_buy_exit else 1.0 - adverse_bps / 10_000.0
+            )
+            slip_bps = (
+                round(
+                    (((fill_px - ref_price) / ref_price) * 10_000.0) * (1.0 if is_buy_exit else -1.0),
+                    3,
+                )
+                if ref_price > 0.0
+                else adverse_bps
+            )
+        else:
+            fill_px, slip_bps = sweep_orderbook(
+                side=exit_side,
+                qty=qty,
+                ref_price=ref_price,
+                book=book,
+                fallback_slippage_bps=self.fallback_slippage_bps,
+                now_ts_ms=ts_ms,
+                price_band_pct=band_pct,
+            )
         fees = calculate_delta_charges(
             spec=spec,
             fill_price=fill_px,

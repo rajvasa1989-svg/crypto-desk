@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import tempfile
 import threading
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+_PARQUET_IO_LOCK = threading.Lock()
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -64,22 +71,42 @@ def _utc_day(ts_ms: int) -> str:
 
 
 def _append_parquet_rows(path: Path, schema: pa.Schema, rows: list[dict[str, Any]]) -> None:
-    """Append a batch into a zstd Parquet file (combining safely across process restarts)."""
+    """Append a batch into a zstd Parquet file atomically with I/O lock and corruption quarantine."""
     if not rows:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     new_table = pa.Table.from_pylist(rows, schema=schema)
-    if path.is_file():
-        try:
-            existing = pq.read_table(path)
-            combined = pa.concat_tables([existing, new_table], promote_options="default")
-        except Exception:
+    with _PARQUET_IO_LOCK:
+        if path.is_file():
+            try:
+                existing = pq.read_table(path)
+                combined = pa.concat_tables([existing, new_table], promote_options="default")
+            except Exception as exc:
+                quarantine = path.with_name(f"{path.stem}.corrupt_{int(time.time() * 1000)}{path.suffix}")
+                try:
+                    os.replace(path, quarantine)
+                    logger.error(
+                        "Quarantined unreadable Parquet archive %s -> %s (%s)",
+                        path,
+                        quarantine,
+                        exc,
+                    )
+                except OSError as q_exc:
+                    logger.error("Failed to quarantine unreadable Parquet %s: %s (orig: %s)", path, q_exc, exc)
+                combined = new_table
+        else:
             combined = new_table
-    else:
-        combined = new_table
-    tmp = path.with_suffix(".parquet.tmp")
-    pq.write_table(combined, str(tmp), compression="zstd")
-    tmp.replace(path)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+        os.close(fd)
+        try:
+            pq.write_table(combined, tmp_name, compression="zstd")
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 class MarketDataRecorder:
@@ -103,6 +130,34 @@ class MarketDataRecorder:
         self._last_books: dict[str, BookSnapshot] = {}
         self._snap_buf: list[tuple[str, dict[str, Any]]] = []
         self._candle_buf: list[tuple[str, dict[str, Any]]] = []
+
+    def hourly_context(self, instruments: set[str], as_of_ms: int) -> dict[tuple[str, int], Tick]:
+        """Last local observation within two minutes BEFORE each completed UTC hour."""
+        result: dict[tuple[str, int], Tick] = {}
+        day = datetime.fromtimestamp(as_of_ms / 1000, UTC).date()
+        columns = ["instrument_key", "ts_ms", "ltp", "oi", "funding_rate", "mark_price", "spot_price"]
+        for offset in range(13):
+            path = self.base_dir / f"{day - timedelta(days=offset)}_snapshots.parquet"
+            if not path.is_file():
+                continue
+            try:
+                parquet = pq.ParquetFile(path)
+                for batch in parquet.iter_batches(columns=columns, batch_size=8192):
+                    for row in batch.to_pylist():
+                        key, ts = row["instrument_key"], row["ts_ms"]
+                        end = (ts // 3_600_000 + 1) * 3_600_000
+                        if key not in instruments or end > as_of_ms or end - ts > 120_000:
+                            continue
+                        old = result.get((key, end))
+                        if old is None or ts > old.ts_ms:
+                            result[key, end] = Tick(
+                                key, ts, row["ltp"], oi=int(row.get("oi") or 0),
+                                funding_rate=row.get("funding_rate"), mark_price=row.get("mark_price"),
+                                spot_price=row.get("spot_price"),
+                            )
+            except (OSError, ValueError, KeyError, TypeError):
+                logging.getLogger(__name__).warning("Incomplete hourly history in %s", path, exc_info=True)
+        return result
 
     def record_book(self, book: BookSnapshot) -> None:
         with self._lock:

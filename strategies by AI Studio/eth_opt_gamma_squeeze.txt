@@ -1,0 +1,53 @@
+import { defineCartridge } from "../archetypes";
+import type { StrategyCartridge } from "../types";
+
+const cartridge: StrategyCartridge = defineCartridge({
+  "id": "eth_opt_gamma_squeeze",
+  "displayName": "ETH Options - Gamma Squeeze",
+  "mode": "PAPER",
+  "instrumentType": "OPTIONS",
+  "underlying": "ETH",
+  "archetype": "opt_gamma_squeeze",
+  "timeframesSec": [
+    900
+  ],
+  "utcWakeWindow": {
+    "startHourUtc": 7,
+    "endHourUtc": 23
+  },
+  "allowWeekends": true,
+  "allowedDirections": [
+    "BUY"
+  ],
+  "orderType": "MARKET",
+  "strikeSpec": "ATM",
+  "defaultEnabled": false,
+  "warmupBars": 20,
+  "riskProfile": {
+    "maxRiskPct": 0.015,
+    "stopLossPct": 0.2912,
+    "targetPct": 0.6115,
+    "trailActivationR": 0.9,
+    "trailDistancePct": 0.1223,
+    "maxHoldMinutes": 240,
+    "minExpectedRR": 2.1
+  },
+  "params": {
+    "timeframe_sec": 900,
+    "bb_period": 20,
+    "squeeze_bw_max": 0.028,
+    "band_mult": 1.5,
+    "squeeze_expiry_bars": 6,
+    "min_vol_mult": 1.35,
+    "min_body_atr": 0.45,
+    "max_opposing_obi": 0.45,
+    "cooldown_bars": 3,
+    "session_start_utc": 7,
+    "session_end_utc": 23,
+    "allow_weekends": 1,
+    "size_mult": 0.5
+  },
+  "bounds": {}
+});
+
+export default cartridge;

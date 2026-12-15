@@ -1,0 +1,57 @@
+import { defineCartridge } from "../archetypes";
+import type { StrategyCartridge } from "../types";
+
+const cartridge: StrategyCartridge = defineCartridge({
+  "id": "btc_fut_vwap_reversion",
+  "displayName": "BTC Futures - VWAP Reversion",
+  "mode": "SHADOW",
+  "instrumentType": "FUTURES",
+  "underlying": "BTC",
+  "archetype": "vwap_reversion",
+  "timeframesSec": [
+    900
+  ],
+  "utcWakeWindow": {
+    "startHourUtc": 0,
+    "endHourUtc": 24
+  },
+  "allowWeekends": true,
+  "allowedDirections": [
+    "BUY",
+    "SELL"
+  ],
+  "orderType": "LIMIT",
+  "strikeSpec": "PERP",
+  "defaultEnabled": false,
+  "warmupBars": 25,
+  "riskProfile": {
+    "maxRiskPct": 0.02,
+    "stopLossPct": 0.00554,
+    "targetPct": 0.014,
+    "atrSlMult": 1.5,
+    "atrTpMult": 3,
+    "trailActivationR": 0.59,
+    "trailDistancePct": 0.00164,
+    "maxHoldMinutes": 300,
+    "minExpectedRR": 2.53
+  },
+  "params": {
+    "timeframe_sec": 900,
+    "vwap_lookback": 24,
+    "zscore_entry": 1.75,
+    "rsi_period": 14,
+    "rsi_oversold": 32,
+    "rsi_overbought": 68,
+    "require_reversal_bar": 1,
+    "max_ema_gap_pct": 0,
+    "cooldown_bars": 2,
+    "session_start_utc": 0,
+    "session_end_utc": 24,
+    "allow_weekends": 1,
+    "order_type": "MAKER",
+    "size_mult": 0.5
+  },
+  "bounds": {}
+});
+
+export default cartridge;

@@ -1,0 +1,55 @@
+import { defineCartridge } from "../archetypes";
+import type { StrategyCartridge } from "../types";
+
+const cartridge: StrategyCartridge = defineCartridge({
+  "id": "btc_fut_trend_breakout_sh_v1",
+  "displayName": "BTC Futures - Trend Breakout Shadow v1",
+  "mode": "SHADOW",
+  "instrumentType": "FUTURES",
+  "underlying": "BTC",
+  "archetype": "trend_breakout",
+  "timeframesSec": [
+    900
+  ],
+  "utcWakeWindow": {
+    "startHourUtc": 0,
+    "endHourUtc": 24
+  },
+  "allowWeekends": true,
+  "allowedDirections": [
+    "BUY",
+    "SELL"
+  ],
+  "orderType": "MARKET",
+  "strikeSpec": "PERP",
+  "parentStrategyId": "btc_fut_trend_breakout",
+  "defaultEnabled": true,
+  "warmupBars": 25,
+  "riskProfile": {
+    "maxRiskPct": 0.02,
+    "stopLossPct": 0.00554,
+    "targetPct": 0.014,
+    "atrSlMult": 1.5,
+    "atrTpMult": 3,
+    "trailActivationR": 0.59,
+    "trailDistancePct": 0.00164,
+    "maxHoldMinutes": 300,
+    "minExpectedRR": 2.53
+  },
+  "params": {
+    "timeframe_sec": 900,
+    "fast_ema": 8,
+    "slow_ema": 21,
+    "breakout_lookback": 12,
+    "min_atr_pct": 0.0012,
+    "max_ext_atr": 0,
+    "max_funding_abs": 0.0008,
+    "cooldown_bars": 2,
+    "session_start_utc": 0,
+    "session_end_utc": 24,
+    "allow_weekends": 1
+  },
+  "bounds": {}
+});
+
+export default cartridge;

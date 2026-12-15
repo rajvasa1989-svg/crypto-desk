@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from config import OPTIONS_ENABLED_UNDERLYINGS, ROOT_DIR, SUPPORTED_UNDERLYINGS
+from config import OPTIONS_ENABLED_UNDERLYINGS, ROOT_DIR, SUPPORTED_UNDERLYINGS, Settings
 from core.clock import is_live_market_hours, is_market_session_window, now_ms
 from core.models import ExitPlan, Signal
 from core.store import DeskStore
@@ -85,10 +85,10 @@ def test_all_22_cartridges_load_cleanly() -> None:
         mgr.bind_underlying(u, perp_key=perp.instrument_key, ce_key=ce, pe_key=pe, qty=1, perp_qty=1)
 
     recs = mgr.records()
-    assert len(recs) == 50
+    assert len(recs) == 55
     futures = [r for r in recs.values() if r.manifest.instrument_type == "FUTURES"]
     options = [r for r in recs.values() if r.manifest.instrument_type == "OPTIONS"]
-    assert len(futures) == 38
+    assert len(futures) == 43
     assert len(options) == 12
     assert all(r.state == ("ACTIVE" if r.manifest.enabled else "DISABLED") and not r.error for r in recs.values())
 
@@ -294,7 +294,7 @@ def test_dashboard_api_csrf_and_toml_workbench(tmp_path: Path) -> None:
     assert h.status_code == 200
     hdata = h.json()
     assert hdata["port"] == 8503
-    assert hdata["strategies_count"] == 50
+    assert hdata["strategies_count"] == 55
     csrf = hdata["csrf_token"]
 
     # Rejects missing CSRF
@@ -491,7 +491,7 @@ def test_dynamic_risk_parity_lot_sizing(tmp_path: Path) -> None:
     q_xrp_fut = daemon._compute_paper_qty(1.0, 0.78, sl_pct=0.018, instrument_type="FUTURES")
     assert 800 <= q_xrp_fut <= 880
 
-    # BTC Options (cv=0.001, px=235 -> 1 lot = ₹19.98; 1.5% risk = ₹750; sl=24% -> prem ₹3,125 -> ~156 lots)
+    # BTC Options (cv=0.001, px=235 -> 1 lot = ₹19.98; 0.75% risk = ₹375; sl=24% -> prem ₹1,562.5 -> ~78 lots)
     opt_spec = ContractSpec(
         instrument_key="DELTA_OPT:C-BTC-47400-121226",
         exchange="DELTA_INDIA",
@@ -514,7 +514,7 @@ def test_dynamic_risk_parity_lot_sizing(tmp_path: Path) -> None:
         instrument_type="OPTIONS",
     )
     sized = daemon._size_signal_for_capital(sig, opt_spec)
-    assert 145 <= sized.qty <= 170
+    assert 70 <= sized.qty <= 86
 
 
 def test_dashboard_v2_upgrade_gate_funnel_toggle_reconcile_and_public_ws(tmp_path: Path) -> None:
@@ -570,7 +570,7 @@ def test_dashboard_v2_upgrade_gate_funnel_toggle_reconcile_and_public_ws(tmp_pat
     snap = client.get("/api/state").json()
     assert snap["positions"][0]["r_multiple"] == 0.0
     assert snap["positions"][0]["mfe_pct"] == 0.0
-    assert "session_regime" in snap and snap["session_regime"]["total_strategies"] == 50
+    assert "session_regime" in snap and snap["session_regime"]["total_strategies"] == 55
     assert "funding_telemetry" in snap and len(snap["funding_telemetry"]["instruments"]) == 11
     assert "options_telemetry" in snap and len(snap["options_telemetry"]) == 3
     assert snap["risk"]["open_risk_at_stop_inr"] > 0.0
@@ -937,6 +937,7 @@ def test_smart_exits_streak_lock_regime_filter_and_scanner(tmp_path: Path) -> No
 
     # 3) Daemon: 39 PAPER + 7 SHADOW (full restored + Bang-On portfolio), vwap_reversion exempt from BTC 1h trend block
     daemon = CryptoDeskDaemon(
+        settings=Settings(paper_allocation_trial=False),
         data_dir=tmp_path / "d2",
         cache_dir=tmp_path / "c2",
         plugins_dir=ROOT_DIR / "strategy" / "plugins",
@@ -944,9 +945,9 @@ def test_smart_exits_streak_lock_regime_filter_and_scanner(tmp_path: Path) -> No
     daemon.bootstrap_universe(fetch_live_products=False)
     daemon._last_data_ts_ms = now_ms()
     snap = daemon.state_snapshot()
-    assert len(snap["scanner"]) == 50
-    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "PAPER") == 32
-    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "SHADOW") == 18
+    assert len(snap["scanner"]) == 55
+    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "PAPER") == 40
+    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "SHADOW") == 15
 
     # BTC 1h bearish regime blocks SOL trend_breakout BULL, while allowing vwap_reversion fade & AAVE NONE gate
     daemon._regime_1h["BTC"] = {"trend": "BEAR", "ema_gap_pct": -0.005, "atr_pct": 0.003}
@@ -1754,7 +1755,7 @@ def test_audit_regressions_live_fx_mirror_capital_replay_funding_and_backtest(tm
         cfg = tomllib.loads(p.read_text(encoding="utf-8"))
         if str(cfg.get("lifecycle_state") or "PAPER").upper() != "SHADOW":
             paper_ids.append(cfg["strategy_id"])
-    assert len(paper_ids) == 32
+    assert len(paper_ids) == 40
     assert set(paper_ids).issubset(set(backtest_delta.ENGINE_MAP.keys()))
 
     # 4) replay_recorded_day handles 08:00 UTC funding boundary + UTC rollover cleanly

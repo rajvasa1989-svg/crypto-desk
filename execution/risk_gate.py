@@ -68,6 +68,7 @@ class RiskGate:
         max_feed_age_ms: int = 15_000,
         default_leverage_margin_pct: float = DEFAULT_FUTURES_MIN_MARGIN_PCT,
         max_open_risk_pct_of_daily_sl: float = DEFAULT_OPEN_RISK_PCT_OF_DAILY_SL,
+        enforce_cluster_caps: bool = True,
     ) -> None:
         self.initial_capital = float(initial_capital)
         self.max_capital_util_pct = float(max_capital_util_pct)
@@ -79,6 +80,7 @@ class RiskGate:
         self.max_feed_age_ms = int(max_feed_age_ms)
         self.default_leverage_margin_pct = float(default_leverage_margin_pct)
         self.max_open_risk_pct_of_daily_sl = float(max_open_risk_pct_of_daily_sl)
+        self.enforce_cluster_caps = bool(enforce_cluster_caps)
 
         self.halted: bool = False
         self.halt_reason: str = ""
@@ -89,8 +91,12 @@ class RiskGate:
         self._active_utc_day: str = ""
 
     @property
+    def raw_equity(self) -> float:
+        return self.initial_capital + self._cumulative_realized_pnl
+
+    @property
     def rolling_capital(self) -> float:
-        return max(1_000.0, self.initial_capital + self._cumulative_realized_pnl)
+        return max(0.0, self.raw_equity)
 
     @property
     def usable_capital(self) -> float:
@@ -122,8 +128,27 @@ class RiskGate:
             self.paused_underlyings.discard(u)
         return u in self.paused_underlyings
 
+    def export_manual_state(self) -> dict[str, object]:
+        return {
+            "halted": bool(self.halted and self.halt_reason == "MANUAL"),
+            "halt_reason": self.halt_reason if self.halt_reason == "MANUAL" else "",
+            "paused_underlyings": sorted(self.paused_underlyings),
+        }
+
+    def hydrate_manual_state(self, state: dict[str, object]) -> None:
+        if not isinstance(state, dict):
+            return
+        if bool(state.get("halted")):
+            self.halted = True
+            self.halt_reason = str(state.get("halt_reason") or "MANUAL")
+        raw_paused = state.get("paused_underlyings")
+        if isinstance(raw_paused, list):
+            self.paused_underlyings = {
+                str(u).upper().strip() for u in raw_paused if str(u).strip()
+            }
+
     def sync_utc_day(self, utc_day_iso: str) -> bool:
-        """Reset daily P&L and auto-unhalt daily-SL lockout on 00:00 UTC rollover."""
+        """Reset daily P&L and auto-unhalt daily-SL lockout on 00:00 UTC rollover (never unhalt INSOLVENT)."""
         if not self._active_utc_day:
             self._active_utc_day = utc_day_iso
             return False
@@ -131,31 +156,45 @@ class RiskGate:
             self._active_utc_day = utc_day_iso
             self._daily_realized_pnl = 0.0
             self._strategy_loss_streak.clear()
-            if self.halted and self.halt_reason == "DAILY_LOSS_LIMIT":
+            if self.raw_equity <= 0.0:
+                self.halted = True
+                self.halt_reason = "INSOLVENT"
+            elif self.halted and self.halt_reason == "DAILY_LOSS_LIMIT":
                 self.halted = False
                 self.halt_reason = ""
             return True
         return False
 
-    def record_realized_pnl(self, net_pnl_inr: float, *, strategy_id: str = "") -> None:
+    def record_realized_pnl(
+        self, net_pnl_inr: float, *, strategy_id: str = "", position_net: float | None = None
+    ) -> None:
         self._daily_realized_pnl += float(net_pnl_inr)
         self._cumulative_realized_pnl += float(net_pnl_inr)
         if strategy_id:
-            if net_pnl_inr < 0.0:
+            outcome = net_pnl_inr if position_net is None else position_net
+            if outcome < 0.0:
                 self._strategy_loss_streak[strategy_id] = self._strategy_loss_streak.get(strategy_id, 0) + 1
-            elif net_pnl_inr > 0.0:
+            elif outcome > 0.0:
                 self._strategy_loss_streak[strategy_id] = 0
-        if self._daily_realized_pnl <= -self.daily_loss_limit_inr:
+        if self.raw_equity <= 0.0:
+            self.halted = True
+            self.halt_reason = "INSOLVENT"
+        elif self._daily_realized_pnl <= -self.daily_loss_limit_inr:
             self.halted = True
             self.halt_reason = "DAILY_LOSS_LIMIT"
 
     def locked_strategies(self, max_streak: int = 2) -> list[str]:
+        if max_streak <= 0:
+            return []
         return sorted(sid for sid, cnt in self._strategy_loss_streak.items() if cnt >= max_streak)
 
     def hydrate_pnl(self, *, daily_realized_inr: float, cumulative_realized_inr: float) -> None:
         self._daily_realized_pnl = float(daily_realized_inr)
         self._cumulative_realized_pnl = float(cumulative_realized_inr)
-        if self._daily_realized_pnl <= -self.daily_loss_limit_inr:
+        if self.raw_equity <= 0.0:
+            self.halted = True
+            self.halt_reason = "INSOLVENT"
+        elif self._daily_realized_pnl <= -self.daily_loss_limit_inr:
             self.halted = True
             self.halt_reason = "DAILY_LOSS_LIMIT"
 
@@ -178,6 +217,8 @@ class RiskGate:
         initial_margin_pct: float = 0.0,
         maintenance_margin_pct: float = 0.0,
         sl_pct: float = 0.0,
+        side: str = "BUY",
+        spread_width_inr: float | None = None,
     ) -> float:
         notional_inr = self.position_notional_inr(
             price=price,
@@ -185,6 +226,11 @@ class RiskGate:
             contract_value=contract_value,
         )
         if instrument_type.upper() == "OPTIONS":
+            if side.upper() == "SELL":
+                if spread_width_inr is not None and spread_width_inr > 0.0:
+                    return max(notional_inr, float(spread_width_inr))
+                # Short options require realistic collateral beyond 100% credit collected
+                return max(notional_inr, notional_inr * 2.5)
             # Option buying requires 100% of premium value
             return notional_inr
         # Perpetual futures isolated margin: SL-safe leverage up to desk cap & Delta API initial_margin
@@ -201,7 +247,9 @@ class RiskGate:
         if pos.entry_price <= 0.0 or pos.qty <= 0:
             return 0.0
         if pos.stop_price is not None:
-            dist = abs(pos.entry_price - float(pos.stop_price))
+            # Signed adverse distance only: trailing/BE stop locked in profit has 0.0 open risk
+            sign = 1.0 if pos.side.upper() == "BUY" else -1.0
+            dist = max(0.0, (pos.entry_price - float(pos.stop_price)) * sign)
             return max(0.0, dist * pos.qty * pos.contract_value * self.usd_inr_rate)
         notional = self.position_notional_inr(
             price=pos.entry_price,
@@ -247,12 +295,16 @@ class RiskGate:
         return notional * sl_pct
 
     def check_daily_drawdown(self, open_positions: list[Position]) -> bool:
-        """Return True if combined realized + unrealized daily P&L breaches 10% rolling limit."""
+        """Return True if combined realized + unrealized daily P&L breaches 10% rolling limit or insolvency."""
         unrealized = sum(p.unrealized_pnl + p.funding_accrued for p in open_positions)
         total_day_pnl = self._daily_realized_pnl + unrealized
         if not (math.isfinite(unrealized) and math.isfinite(total_day_pnl)):
             self.halted = True
             self.halt_reason = "NON_FINITE_PNL"
+            return True
+        if self.raw_equity <= 0.0 or (self.raw_equity + unrealized) <= 0.0:
+            self.halted = True
+            self.halt_reason = "INSOLVENT"
             return True
         if total_day_pnl <= -self.daily_loss_limit_inr:
             self.halted = True
@@ -275,6 +327,9 @@ class RiskGate:
         top_book_qty: int | None = None,
         require_depth: bool = False,
     ) -> RiskDecision:
+        if self.raw_equity <= 0.0:
+            self.halted = True
+            self.halt_reason = "INSOLVENT"
         if self.halted:
             return RiskDecision(False, f"DESK_HALTED:{self.halt_reason or 'MANUAL'}")
 
@@ -326,7 +381,7 @@ class RiskGate:
                 return RiskDecision(False, f"MAX_DESK_SAME_DIR:{sig_dir}:{self.max_desk_same_direction}")
 
         cluster = UNDERLYING_CLUSTER.get(signal.underlying.upper(), "")
-        cluster_cap = CLUSTER_SAME_DIR_CAPS.get(cluster, 0) if cluster else 0
+        cluster_cap = CLUSTER_SAME_DIR_CAPS.get(cluster, 0) if (cluster and self.enforce_cluster_caps) else 0
         if cluster and cluster_cap > 0:
             cluster_same_dir = sum(
                 1
@@ -363,10 +418,19 @@ class RiskGate:
                 initial_margin_pct=p.initial_margin_pct,
                 maintenance_margin_pct=p.maintenance_margin_pct,
                 sl_pct=float(p.exit_plan.sl_pct) if p.exit_plan is not None else 0.0,
+                side=p.side,
             )
             for p in open_positions
         )
         sig_sl_pct = float(signal.exit_plan.sl_pct) if signal.exit_plan is not None else 0.0
+        raw_sw = signal.meta.get("spread_width_inr")
+        try:
+            spread_width_inr = float(raw_sw) if raw_sw else None
+        except (TypeError, ValueError):
+            spread_width_inr = None
+        if signal.instrument_type.upper() == "OPTIONS" and signal.side.upper() == "SELL":
+            if spread_width_inr is None or not math.isfinite(spread_width_inr) or spread_width_inr <= 0.0:
+                return RiskDecision(False, "NAKED_SHORT_OPTION_BLOCKED")
         new_margin = self.estimate_margin_inr(
             price=signal.ref_price,
             qty=signal.qty,
@@ -375,6 +439,8 @@ class RiskGate:
             initial_margin_pct=initial_margin_pct,
             maintenance_margin_pct=maintenance_margin_pct,
             sl_pct=sig_sl_pct,
+            side=signal.side,
+            spread_width_inr=spread_width_inr,
         )
         if not (math.isfinite(used_margin) and math.isfinite(new_margin)):
             return RiskDecision(False, "NON_FINITE_MARGIN")
@@ -395,6 +461,8 @@ class RiskGate:
         used_margin = 0.0
         fut_notional = 0.0
         fut_margin = 0.0
+        short_opt_notional = 0.0
+        short_opt_est_margin = 0.0
         total_notional = 0.0
         for p in open_positions:
             p_notional = self.position_notional_inr(
@@ -410,12 +478,16 @@ class RiskGate:
                 initial_margin_pct=p.initial_margin_pct,
                 maintenance_margin_pct=p.maintenance_margin_pct,
                 sl_pct=float(p.exit_plan.sl_pct) if p.exit_plan is not None else 0.0,
+                side=p.side,
             )
             used_margin += p_margin
             total_notional += p_notional
             if p.instrument_type.upper() != "OPTIONS":
                 fut_notional += p_notional
                 fut_margin += p_margin
+            elif p.side.upper() == "SELL":
+                short_opt_notional += p_notional
+                short_opt_est_margin += p_margin
         open_risk = sum(self.position_risk_at_stop_inr(p) for p in open_positions)
         open_reward = sum(self.position_reward_at_target_inr(p) for p in open_positions)
         eff_lev = round(total_notional / max(self.rolling_capital, 1.0), 2)
@@ -448,4 +520,6 @@ class RiskGate:
             "paused_underlyings": sorted(self.paused_underlyings),
             "locked_strategies": self.locked_strategies(self.max_strategy_loss_streak),
             "active_utc_day": self._active_utc_day,
+            "short_option_notional_inr": round(short_opt_notional, 2),
+            "short_option_est_margin_inr": round(short_opt_est_margin, 2),
         }

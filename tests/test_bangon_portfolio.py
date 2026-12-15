@@ -284,12 +284,11 @@ def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None
     manifests = [load_manifest_toml(p) for p in sorted(PLUGINS_DIR.glob("*.toml"))]
     paper_ids = {m.strategy_id for m in manifests if m.lifecycle_state == "PAPER"}
     shadow_ids = {m.strategy_id for m in manifests if m.lifecycle_state == "SHADOW"}
-    assert len(manifests) == 50 and len(paper_ids) == 32 and len(shadow_ids) == 18
+    assert len(manifests) == 55 and len(paper_ids) == 40 and len(shadow_ids) == 15
     assert shadow_ids == {
         "aave_fut_basis_clv_1h",
         "btc_fut_trend_breakout",
         "btc_fut_vwap_reversion",
-        "doge_fut_vol_squeeze",
         "doge_fut_vwap_reversion",
         "eth_fut_squeeze_funding_clv_1h",
         "eth_fut_vwap_reversion",
@@ -297,16 +296,17 @@ def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None
         "slvon_fut_trend_breakout",
         "slvon_fut_vol_squeeze",
         "sol_fut_cx_eth_btc_mom_1h",
-        "btc_fut_trend_breakout_sh_tight",
         "btc_fut_trend_breakout_sh_v1",
         "btc_opt_momentum_sh_v1",
-        "eth_fut_trend_breakout_sh_v1",
         "doge_fut_fakeout_trap_2h",
         "slvon_fut_fakeout_trap_2h",
         "xrp_fut_oi_momentum_4h",
     }
     assert {
         "btc_fut_inside_bar_4h",
+        "eth_fut_trend_breakout_sh_v1",
+        "btc_fut_trend_breakout_sh_tight",
+        "doge_fut_vol_squeeze",
         "eth_fut_inside_bar_4h",
         "aave_fut_vol_squeeze",
         "doge_fut_funding_clv_1h",

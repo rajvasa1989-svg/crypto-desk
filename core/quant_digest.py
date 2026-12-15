@@ -259,6 +259,7 @@ def generate_24h_digest(
     frozen_strategies: list[str] | None = None,
     code_changed: bool = False,
     trigger: str = "manual",
+    research: dict[str, Any] | None = None,
     window_hours: int = 24,
     now_ts_ms: int | None = None,
 ) -> dict[str, Any]:
@@ -826,6 +827,7 @@ def generate_24h_digest(
             "exit_attribution": exit_rows,
             "hot_window": hot_window,
             "cold_window": cold_window,
+            "segment_scorecard": build_segment_scorecard(store),
         },
         "tier3": {
             "execution_forensics": {
@@ -882,6 +884,8 @@ def generate_24h_digest(
         },
     }
 
+    if research:
+        digest["research"] = research
     digest["markdown"] = render_digest_markdown(digest)
 
     digests_dir.mkdir(parents=True, exist_ok=True)
@@ -984,6 +988,10 @@ def render_digest_markdown(d: dict[str, Any]) -> str:
             "",
         ]
     )
+    if d.get("research"):
+        from core.desk_research import research_lines
+
+        lines.extend(research_lines(d["research"]))
     return "\n".join(lines)
 
 
@@ -1028,6 +1036,128 @@ def load_digest(digests_dir: Path, digest_id: str) -> dict[str, Any] | None:
         return json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def build_segment_scorecard(store: DeskStore) -> dict[str, Any]:
+    """Build Strategy x Underlying x Instrument-Type and Instrument-Type Fee/Net scorecard."""
+    rows = store.query(
+        "SELECT strategy_id, underlying, instrument_type, gross_pnl, charges, funding_paid, "
+        "net_pnl, r_multiple, slippage_bps FROM trades ORDER BY closed_ts_ms DESC"
+    )
+    by_segment: dict[tuple[str, str, str], dict[str, Any]] = {}
+    by_type: dict[str, dict[str, Any]] = {}
+    for itype in ("FUTURES", "OPTIONS"):
+        by_type[itype] = {
+            "instrument_type": itype,
+            "trades": 0,
+            "wins": 0,
+            "gross_pnl": 0.0,
+            "charges": 0.0,
+            "funding_paid": 0.0,
+            "net_pnl": 0.0,
+            "gross_win": 0.0,
+            "gross_loss": 0.0,
+            "slip_sum": 0.0,
+            "r_sum": 0.0,
+        }
+
+    for r in rows:
+        sid = str(r.get("strategy_id") or "unknown")
+        und = str(r.get("underlying") or "").upper()
+        itype = str(r.get("instrument_type") or "FUTURES").upper()
+        gross = float(r.get("gross_pnl") or 0.0)
+        chg = float(r.get("charges") or 0.0)
+        fnd = float(r.get("funding_paid") or 0.0)
+        net = float(r.get("net_pnl") or 0.0)
+        rm = float(r.get("r_multiple") or 0.0)
+        slip = float(r.get("slippage_bps") or 0.0)
+
+        key = (sid, und, itype)
+        seg = by_segment.setdefault(
+            key,
+            {
+                "strategy_id": sid,
+                "underlying": und,
+                "instrument_type": itype,
+                "trades": 0,
+                "wins": 0,
+                "gross_pnl": 0.0,
+                "charges": 0.0,
+                "funding_paid": 0.0,
+                "net_pnl": 0.0,
+                "gross_win": 0.0,
+                "gross_loss": 0.0,
+                "slip_sum": 0.0,
+                "r_sum": 0.0,
+            },
+        )
+        t_agg = by_type.setdefault(
+            itype,
+            {
+                "instrument_type": itype,
+                "trades": 0,
+                "wins": 0,
+                "gross_pnl": 0.0,
+                "charges": 0.0,
+                "funding_paid": 0.0,
+                "net_pnl": 0.0,
+                "gross_win": 0.0,
+                "gross_loss": 0.0,
+                "slip_sum": 0.0,
+                "r_sum": 0.0,
+            },
+        )
+        for bucket in (seg, t_agg):
+            bucket["trades"] += 1
+            if net > 0.0:
+                bucket["wins"] += 1
+                bucket["gross_win"] += net
+            else:
+                bucket["gross_loss"] += abs(net)
+            bucket["gross_pnl"] += gross
+            bucket["charges"] += chg
+            bucket["funding_paid"] += fnd
+            bucket["net_pnl"] += net
+            bucket["slip_sum"] += slip
+            bucket["r_sum"] += rm
+
+    def _finalize(bucket: dict[str, Any]) -> dict[str, Any]:
+        n = int(bucket["trades"])
+        gw = float(bucket["gross_win"])
+        gl = float(bucket["gross_loss"])
+        gross = float(bucket["gross_pnl"])
+        chg = float(bucket["charges"])
+        pf = round(gw / gl, 2) if gl > 0.0 else (99.0 if gw > 0.0 else 0.0)
+        wr = round((bucket["wins"] / n) * 100.0, 1) if n else 0.0
+        fee_ratio = round((chg / max(abs(gross), 1.0)) * 100.0, 1) if n else 0.0
+        avg_slip = round(bucket["slip_sum"] / n, 2) if n else 0.0
+        out = {
+            k: v
+            for k, v in bucket.items()
+            if k not in {"gross_win", "gross_loss", "slip_sum"}
+        }
+        out["gross_pnl"] = round(gross, 2)
+        out["charges"] = round(chg, 2)
+        out["funding_paid"] = round(float(bucket["funding_paid"]), 2)
+        out["net_pnl"] = round(float(bucket["net_pnl"]), 2)
+        out["r_sum"] = round(float(bucket["r_sum"]), 2)
+        out["win_rate_pct"] = wr
+        out["profit_factor"] = pf
+        out["fee_to_gross_pct"] = fee_ratio
+        out["avg_slippage_bps"] = avg_slip
+        return out
+
+    segments = sorted(
+        (_finalize(b) for b in by_segment.values()),
+        key=lambda x: x["net_pnl"],
+        reverse=True,
+    )
+    by_instrument_type = {k: _finalize(v) for k, v in by_type.items()}
+    return {
+        "total_trades": len(rows),
+        "by_instrument_type": by_instrument_type,
+        "segments": segments,
+    }
 
 
 def latest_digest_meta(digests_dir: Path) -> dict[str, Any] | None:

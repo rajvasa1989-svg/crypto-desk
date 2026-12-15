@@ -88,6 +88,15 @@ class StrategyRegistry:
                 signals.append(sig)
         return signals
 
+    def warm_candle(self, candle: Candle, snapshot: Tick | None = None) -> None:
+        for sid in sorted(self._enabled):
+            strategy = self._strategies[sid]
+            warm = getattr(strategy, "warm_candle", None)
+            if warm:
+                warm(candle, snapshot)
+            else:
+                strategy.on_candle(candle)
+
     def dispatch_candle(self, candle: Candle) -> list[Signal]:
         signals: list[Signal] = []
         for sid in sorted(self._enabled):

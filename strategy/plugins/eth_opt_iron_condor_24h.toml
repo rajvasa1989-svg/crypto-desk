@@ -11,7 +11,7 @@ risk_group = "CRYPTO_BETA"
 
 [params]
 timeframe_sec = 3600
-entry_mode = "LOW_VOL_SQUEEZE"
+entry_mode = "HYBRID_VRP_OR_SQUEEZE"
 min_vrp_ratio = 1.05
 bb_period = 20
 squeeze_bw_max = 0.042

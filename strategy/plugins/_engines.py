@@ -211,6 +211,25 @@ class _BaseCryptoCartridge(BaseStrategy):
         self._bars_since_signal: int = 999
         self._squeeze_bars_ago: int | None = None
         self._last_scan_state: str = "Warming up"
+        self._warming = False
+
+    def warm_candle(self, candle: Candle, snapshot: Tick | None = None) -> None:
+        """Seed indicators without backfilling today's quotes into every historical bar."""
+        if candle.timeframe_sec != self.timeframe_sec:
+            return
+        saved = self._last_mark_price, self._last_spot_price, self._last_oi, self._last_funding_rate
+        self._warming = True
+        try:
+            self._last_mark_price = self._last_spot_price = self._last_oi = self._last_funding_rate = 0.0
+            if snapshot and snapshot.instrument_key == self.perp_key:
+                self._last_mark_price = snapshot.mark_price or 0.0
+                self._last_spot_price = snapshot.spot_price or 0.0
+                self._last_oi = snapshot.oi
+                self._last_funding_rate = snapshot.funding_rate or 0.0
+            self.on_candle(candle)
+        finally:
+            self._last_mark_price, self._last_spot_price, self._last_oi, self._last_funding_rate = saved
+            self._warming = False
 
     def scanner_status(self, now_ts_ms: int | None = None) -> dict[str, str | int | bool]:
         """Return compact live scanner readiness for dashboard visibility."""
@@ -398,6 +417,8 @@ class _BaseCryptoCartridge(BaseStrategy):
             max_spread_bps=base.max_spread_bps,
             auto_be_r=base.auto_be_r,
             min_top_book_qty=base.min_top_book_qty,
+            partial_tp_r=base.partial_tp_r,
+            partial_tp_frac=base.partial_tp_frac,
         )
         return resolved, round(vol_ratio, 3), cur_atr_pct
 
@@ -418,15 +439,20 @@ class _BaseCryptoCartridge(BaseStrategy):
         ts_ms: int,
         reason: str,
     ) -> Signal | None:
-        if (
-            ref_price <= 0.0
-            or not instrument_key
-            or not self._direction_allowed(side)
-            or not self._spread_ok(instrument_key)
-            or not self._depth_ok(instrument_key)
-            or not self._session_ok(ts_ms)
-        ):
+        if self._warming:
             return None
+        if ref_price <= 0.0 or not instrument_key:
+            self._last_scan_state = "No valid contract price"
+            return None
+        for allowed, label in (
+            (self._direction_allowed(side), "Direction disabled"),
+            (self._spread_ok(instrument_key), "Spread above limit"),
+            (self._depth_ok(instrument_key), "Insufficient depth"),
+            (self._session_ok(ts_ms), "Outside session"),
+        ):
+            if not allowed:
+                self._last_scan_state = label
+                return None
         self._bars_since_signal = 0
         spot_close = self._candles[-1].close if self._candles else ref_price
         resolved_ep, vol_ratio, cur_atr_pct = self._resolve_adaptive_exit_plan(spot_close)
@@ -1504,42 +1530,25 @@ class OptionsIronCondorStrategy(_BaseCryptoCartridge):
             self._last_scan_state = f"Trend Breakout ({gap_pct * 100:.2f}%)"
             return None
 
-        if self.entry_mode == "HIGH_VRP_IV_GT_RV":
+        is_saturday = datetime.fromtimestamp(candle.ts_ms / 1000.0, tz=UTC).weekday() == 5
+        vrp_ok = vrp >= self.min_vrp_ratio
+        sqz_ok = 0.0 < bw <= (self.squeeze_bw_max * (1.15 if is_saturday else 1.0))
+        if self.entry_mode == "HYBRID_VRP_OR_SQUEEZE":
+            self._last_scan_state = f"VRP={vrp:.2f}x · BW={bw * 100:.2f}%{' · SAT' if is_saturday else ''}"
+            if not (vrp_ok or sqz_ok):
+                return None
+        elif self.entry_mode == "HIGH_VRP_IV_GT_RV":
             self._last_scan_state = f"VRP={vrp:.2f}x (IV={live_iv * 100:.0f}% RV={rv * 100:.0f}%)"
-            if vrp < self.min_vrp_ratio:
+            if not vrp_ok:
                 return None
         else:
             self._last_scan_state = f"Squeeze BW={bw * 100:.2f}%"
-            if bw <= 0.0 or bw > self.squeeze_bw_max:
+            if not sqz_ok:
                 return None
 
-        if ef <= es and ce_px is not None:
-            return self._emit(
-                instrument_key=self.ce_key,
-                side="SELL",
-                direction="BEAR",
-                ref_price=ce_px,
-                ts_ms=candle.ts_ms,
-                reason=f"opt_iron_condor_short_ce_{self.entry_mode.lower()}",
-            )
-        if pe_px is not None:
-            return self._emit(
-                instrument_key=self.pe_key,
-                side="SELL",
-                direction="BULL",
-                ref_price=pe_px,
-                ts_ms=candle.ts_ms,
-                reason=f"opt_iron_condor_short_pe_{self.entry_mode.lower()}",
-            )
-        if ce_px is not None:
-            return self._emit(
-                instrument_key=self.ce_key,
-                side="SELL",
-                direction="BEAR",
-                ref_price=ce_px,
-                ts_ms=candle.ts_ms,
-                reason=f"opt_iron_condor_short_ce_{self.entry_mode.lower()}",
-            )
+        # FIX-09: Block naked single-leg short option emission.
+        # True 4-leg defined-risk Iron Condors are managed atomically by execution/iron_condor.py.
+        self._last_scan_state = "Disabled: naked single-leg short blocked (use 4-leg Condor)"
         return None
 
 
@@ -1677,7 +1686,11 @@ class FuturesBasisCLVFadeStrategy(_BaseCryptoCartridge):
             or len(self._basis_hist) < self.basis_lookback
             or self._bars_since_signal < self.cooldown_bars
         ):
-            self._last_scan_state = f"BasisCLV Warmup ({len(self._basis_hist)}/{self.basis_lookback})"
+            self._last_scan_state = (
+                f"Cooldown ({self.cooldown_bars - self._bars_since_signal} bars)"
+                if self._bars_since_signal < self.cooldown_bars
+                else f"BasisCLV Warmup ({len(self._basis_hist)}/{self.basis_lookback})"
+            )
             return None
 
         win = list(self._basis_hist)[-self.basis_lookback :]
@@ -1899,5 +1912,374 @@ class FuturesCrossAssetMomFadeStrategy(_BaseCryptoCartridge):
                 ref_price=candle.close,
                 ts_ms=candle.ts_ms,
                 reason="fut_cx_eth_btc_mom_fade_long",
+            )
+        return None
+
+
+class FuturesMondayLowVolTrapStrategy(_BaseCryptoCartridge):
+    """Monday low-vol fakeout trap: fade 4h Monday pumps when rolling vol is compressed (OOS +108.5 bps, t=+4.30)."""
+
+    DEFAULT_EXIT_PLAN = ExitPlan(
+        sl_pct=0.022,
+        target_pct=0.055,
+        trail_activate_pct=0.020,
+        trail_step_pct=0.010,
+        max_hold_min=1440,
+        max_spread_bps=18.0,
+        auto_be_r=1.10,
+        partial_tp_r=1.5,
+        partial_tp_frac=0.5,
+    )
+
+    def __init__(
+        self,
+        *,
+        vol_lookback: int = 72,
+        max_vol_percentile: float = 0.25,
+        min_pump_ret: float = 0.010,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.vol_lookback = max(20, int(vol_lookback))
+        self.max_vol_percentile = float(max_vol_percentile)
+        self.min_pump_ret = float(min_pump_ret)
+        self._range_hist: deque[float] = deque(maxlen=max(120, self.vol_lookback + 10))
+
+    def on_candle(self, candle: Candle) -> Signal | None:
+        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
+            return None
+        if self._is_dead_bar(candle):
+            return None
+        self._bars_since_signal += 1
+        self._candles.append(candle)
+        rng_pct = (candle.high - candle.low) / candle.close if candle.close > 0.0 else 0.0
+        self._range_hist.append(rng_pct)
+        if len(self._candles) < 3 or len(self._range_hist) < 20 or self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = f"MonTrap Warmup ({len(self._range_hist)}/20)"
+            return None
+
+        dt = datetime.fromtimestamp(candle.ts_ms / 1000.0, tz=UTC)
+        if dt.weekday() != 0:
+            self._last_scan_state = f"Waiting Mon (dow={dt.weekday()})"
+            return None
+
+        hist = list(self._range_hist)[:-1]
+        win = hist[-self.vol_lookback :]
+        prior_regime_vol = sum(hist[-6:]) / float(max(1, len(hist[-6:])))
+        vol_pct = sum(1 for x in win if x <= prior_regime_vol) / float(max(1, len(win)))
+        prev_close = self._candles[-2].close
+        bar_ret = ((candle.close - prev_close) / prev_close) if prev_close > 0.0 else 0.0
+        self._last_scan_state = f"Mon VolPct={vol_pct:.2f} · Ret={bar_ret * 100:+.2f}%"
+
+        if vol_pct <= self.max_vol_percentile and bar_ret >= self.min_pump_ret:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="SELL",
+                direction="BEAR",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_monday_lowvol_trap_short",
+            )
+        return None
+
+
+class FuturesBasisSnapbackStrategy(_BaseCryptoCartridge):
+    """1h Mark-Spot Basis Snapback: fade extreme 72h basis z-scores.
+
+    (OOS +25.0bp short t=+3.58, +27.5bp long t=+2.43)."""
+
+    DEFAULT_EXIT_PLAN = ExitPlan(
+        sl_pct=0.014,
+        target_pct=0.032,
+        trail_activate_pct=0.012,
+        trail_step_pct=0.006,
+        max_hold_min=480,
+        max_spread_bps=15.0,
+        auto_be_r=1.0,
+        partial_tp_r=1.2,
+        partial_tp_frac=0.5,
+    )
+
+    def __init__(
+        self,
+        *,
+        basis_lookback: int = 72,
+        zscore_entry: float = 2.0,
+        min_abs_basis_bps: float = 4.5,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.basis_lookback = max(24, int(basis_lookback))
+        self.zscore_entry = float(zscore_entry)
+        self.min_abs_basis_bps = float(min_abs_basis_bps)
+
+    def on_candle(self, candle: Candle) -> Signal | None:
+        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
+            return None
+        if self._is_dead_bar(candle):
+            return None
+        self._bars_since_signal += 1
+        self._candles.append(candle)
+
+        basis_bps: float | None = None
+        if self._last_mark_price > 0.0 and self._last_spot_price > 0.0:
+            basis_bps = ((self._last_mark_price - self._last_spot_price) / self._last_spot_price) * 10_000.0
+        elif len(self._candles) >= 21 and candle.close > 0.0:
+            es = ema_series([c.close for c in self._candles], 21)
+            if es > 0.0:
+                basis_bps = ((candle.close - es) / es) * 10_000.0
+        if basis_bps is None:
+            return None
+        self._basis_hist.append(basis_bps)
+        if len(self._basis_hist) < self.basis_lookback or self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = f"BasisSnap Warmup ({len(self._basis_hist)}/{self.basis_lookback})"
+            return None
+
+        win = list(self._basis_hist)[-self.basis_lookback :]
+        mean_b = sum(win) / float(len(win))
+        std_b = math.sqrt(sum((x - mean_b) ** 2 for x in win) / float(len(win)))
+        z = (basis_bps - mean_b) / std_b if std_b > 1e-6 else 0.0
+        self._last_scan_state = f"Basis={basis_bps:+.1f}bp · Z={z:+.2f}"
+
+        if z >= self.zscore_entry and basis_bps >= self.min_abs_basis_bps:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="SELL",
+                direction="BEAR",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_basis_snapback_short",
+            )
+        if z <= -self.zscore_entry and basis_bps <= -self.min_abs_basis_bps:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="BUY",
+                direction="BULL",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_basis_snapback_long",
+            )
+        return None
+
+
+class FuturesOILeverageMomentumStrategy(_BaseCryptoCartridge):
+    """4h OI Leverage Momentum: 4h pump >2% + OI expansion >4% + positive funding -> LONG (OOS +119.8 bps, t=+2.54)."""
+
+    DEFAULT_EXIT_PLAN = ExitPlan(
+        sl_pct=0.028,
+        target_pct=0.075,
+        trail_activate_pct=0.024,
+        trail_step_pct=0.012,
+        max_hold_min=1440,
+        max_spread_bps=18.0,
+        auto_be_r=1.10,
+        partial_tp_r=1.5,
+        partial_tp_frac=0.5,
+    )
+
+    def __init__(
+        self,
+        *,
+        min_ret: float = 0.020,
+        min_oi_chg: float = 0.040,
+        min_funding_8h: float = 0.0001,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.min_ret = float(min_ret)
+        self.min_oi_chg = float(min_oi_chg)
+        self.min_funding_8h = float(min_funding_8h)
+
+    def on_candle(self, candle: Candle) -> Signal | None:
+        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
+            return None
+        if self._is_dead_bar(candle):
+            return None
+        self._bars_since_signal += 1
+        self._candles.append(candle)
+        cur_oi = float(candle.oi) if candle.oi > 0 else self._last_oi
+        self._oi_hist.append(cur_oi)
+        if len(self._candles) < 3 or len(self._oi_hist) < 2 or self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = f"OILev Warmup ({len(self._candles)}b)"
+            return None
+
+        prev_close = self._candles[-2].close
+        prev_oi = self._oi_hist[-2]
+        if prev_close <= 0.0 or prev_oi <= 0.0 or cur_oi <= 0.0:
+            self._last_scan_state = "Awaiting Live OI"
+            return None
+
+        ret = (candle.close - prev_close) / prev_close
+        oi_chg = (cur_oi - prev_oi) / prev_oi
+        fr = self._last_funding_rate
+        self._last_scan_state = f"Ret={ret * 100:+.2f}% · OI={oi_chg * 100:+.2f}% · Fr={fr * 10000:+.1f}bp"
+
+        if ret >= self.min_ret and oi_chg >= self.min_oi_chg and fr >= self.min_funding_8h:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="BUY",
+                direction="BULL",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_oi_leverage_momentum_long",
+            )
+        return None
+
+
+class FuturesLiqFlushSpringboardStrategy(_BaseCryptoCartridge):
+    """1h Liquidation Flush Springboard: 4h dump <-2% + OI flush <-4% + negative basis <-10bps -> LONG.
+
+    (ALL +150.2bps, t=+5.88)."""
+
+    DEFAULT_EXIT_PLAN = ExitPlan(
+        sl_pct=0.025,
+        target_pct=0.068,
+        trail_activate_pct=0.022,
+        trail_step_pct=0.011,
+        max_hold_min=1440,
+        max_spread_bps=20.0,
+        auto_be_r=1.10,
+        partial_tp_r=1.5,
+        partial_tp_frac=0.5,
+    )
+
+    def __init__(
+        self,
+        *,
+        lookback_bars: int = 4,
+        max_ret: float = -0.020,
+        max_oi_chg: float = -0.040,
+        max_basis_bps: float = -10.0,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.lookback_bars = max(1, int(lookback_bars))
+        self.max_ret = float(max_ret)
+        self.max_oi_chg = float(max_oi_chg)
+        self.max_basis_bps = float(max_basis_bps)
+
+    def on_candle(self, candle: Candle) -> Signal | None:
+        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
+            return None
+        if self._is_dead_bar(candle):
+            return None
+        self._bars_since_signal += 1
+        self._candles.append(candle)
+        cur_oi = float(candle.oi) if candle.oi > 0 else self._last_oi
+        self._oi_hist.append(cur_oi)
+        if (
+            len(self._candles) <= self.lookback_bars
+            or len(self._oi_hist) <= self.lookback_bars
+            or self._bars_since_signal < self.cooldown_bars
+        ):
+            self._last_scan_state = f"LiqFlush Warmup ({len(self._candles)}b)"
+            return None
+
+        prev_close = self._candles[-(self.lookback_bars + 1)].close
+        prev_oi = self._oi_hist[-(self.lookback_bars + 1)]
+        if prev_close <= 0.0 or prev_oi <= 0.0 or cur_oi <= 0.0:
+            self._last_scan_state = "Awaiting Live OI"
+            return None
+
+        ret = (candle.close - prev_close) / prev_close
+        oi_chg = (cur_oi - prev_oi) / prev_oi
+        basis_bps = 0.0
+        if (
+            self._last_mark_price > 0.0
+            and self._last_spot_price > 0.0
+            and abs(self._last_mark_price - self._last_spot_price) > 1e-9
+        ):
+            basis_bps = ((self._last_mark_price - self._last_spot_price) / self._last_spot_price) * 10_000.0
+        elif len(self._candles) >= 21 and candle.close > 0.0:
+            es = ema_series([c.close for c in self._candles], 21)
+            if es > 0.0:
+                basis_bps = ((candle.close - es) / es) * 10_000.0
+        self._last_scan_state = f"Ret={ret * 100:+.2f}% · OI={oi_chg * 100:+.2f}% · B={basis_bps:+.1f}bp"
+
+        if ret <= self.max_ret and oi_chg <= self.max_oi_chg and basis_bps <= self.max_basis_bps:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="BUY",
+                direction="BULL",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_liq_flush_springboard_long",
+            )
+        return None
+
+
+class FuturesClimaxSpikeFadeStrategy(_BaseCryptoCartridge):
+    """5m Climax Volume-Spike Fade: fade |ret_z| > 2.5 with >3x volume surge (Alts/Metals t=2.2 to 4.0)."""
+
+    DEFAULT_EXIT_PLAN = ExitPlan(
+        sl_pct=0.009,
+        target_pct=0.020,
+        trail_activate_pct=0.008,
+        trail_step_pct=0.004,
+        max_hold_min=90,
+        max_spread_bps=15.0,
+        auto_be_r=1.0,
+        partial_tp_r=1.2,
+        partial_tp_frac=0.5,
+    )
+
+    def __init__(
+        self,
+        *,
+        ret_lookback: int = 20,
+        zscore_entry: float = 2.5,
+        min_vol_mult: float = 3.0,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.ret_lookback = max(10, int(ret_lookback))
+        self.zscore_entry = float(zscore_entry)
+        self.min_vol_mult = float(min_vol_mult)
+        self._ret_hist: deque[float] = deque(maxlen=max(60, self.ret_lookback + 10))
+
+    def on_candle(self, candle: Candle) -> Signal | None:
+        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
+            return None
+        if self._is_dead_bar(candle):
+            return None
+        self._bars_since_signal += 1
+        prev_close = self._candles[-1].close if self._candles else 0.0
+        self._candles.append(candle)
+        if prev_close <= 0.0:
+            return None
+        bar_ret = (candle.close - prev_close) / prev_close
+        self._ret_hist.append(bar_ret)
+        if len(self._ret_hist) < self.ret_lookback + 1 or self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = f"Climax Warmup ({len(self._ret_hist)}/{self.ret_lookback + 1})"
+            return None
+
+        hist_rets = list(self._ret_hist)[-(self.ret_lookback + 1) : -1]
+        mean_r = sum(hist_rets) / float(len(hist_rets))
+        std_r = math.sqrt(sum((x - mean_r) ** 2 for x in hist_rets) / float(len(hist_rets)))
+        if std_r <= 1e-7:
+            return None
+        z_ret = (bar_ret - mean_r) / std_r
+        vol_ok = self._volume_surge_ok(self._candles, self.min_vol_mult)
+        self._last_scan_state = f"RetZ={z_ret:+.2f} · VolSurge={int(vol_ok)}"
+        if not vol_ok:
+            return None
+
+        if z_ret >= self.zscore_entry:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="SELL",
+                direction="BEAR",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_climax_spike_fade_short",
+            )
+        if z_ret <= -self.zscore_entry:
+            return self._emit(
+                instrument_key=self.perp_key,
+                side="BUY",
+                direction="BULL",
+                ref_price=candle.close,
+                ts_ms=candle.ts_ms,
+                reason="fut_climax_spike_fade_long",
             )
         return None

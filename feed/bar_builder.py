@@ -72,6 +72,10 @@ class BarBuilder:
                 )
                 continue
 
+            # Compact ticker messages omit rolling volume. A missing sample must
+            # neither reset the counter nor count the first REST total as a delta.
+            tick_vol = tick_vol or current.last_volume
+            delta = max(0, tick_vol - current.last_volume) if current.last_volume else 0
             if bucket_start < current.bucket_start_ms:
                 continue
 
@@ -90,7 +94,7 @@ class BarBuilder:
                     )
                 )
                 # Track positive steps across 24h rolling volume decays as well as monotonic totals.
-                opening_delta = max(0, tick_vol - current.last_volume)
+                opening_delta = delta
                 self._open[key] = _OpenBar(
                     instrument_key=tick.instrument_key,
                     timeframe_sec=tf,
@@ -110,8 +114,7 @@ class BarBuilder:
             if tick.ltp < current.low:
                 current.low = tick.ltp
             current.close = tick.ltp
-            if tick_vol > current.last_volume:
-                current.accum_volume += tick_vol - current.last_volume
+            current.accum_volume += delta
             current.last_volume = tick_vol
             current.oi = tick.oi
 

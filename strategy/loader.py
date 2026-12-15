@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -153,6 +154,8 @@ def _instantiate_strategy(
                 "max_spread_bps": base_ep.max_spread_bps,
                 "auto_be_r": base_ep.auto_be_r,
                 "min_top_book_qty": base_ep.min_top_book_qty,
+                "partial_tp_r": base_ep.partial_tp_r,
+                "partial_tp_frac": base_ep.partial_tp_frac,
                 **exit_plan_overrides,
             }
         else:
@@ -458,8 +461,14 @@ class DynamicPluginManager:
         interval_sec: float = 2.0,
         on_change: Callable[[ReconcileResult], None] | None = None,
     ) -> None:
+        log = logging.getLogger(__name__)
         while True:
             await asyncio.sleep(interval_sec)
-            res = self.reconcile()
-            if res.has_changes and on_change is not None:
-                on_change(res)
+            try:
+                res = self.reconcile()
+                if res.has_changes and on_change is not None:
+                    on_change(res)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("DynamicPluginManager.watch_loop iteration failed; continuing")

@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS positions (
     entry_context_json TEXT NOT NULL DEFAULT '',
     exit_plan_json TEXT NOT NULL DEFAULT '',
     entry_charges REAL NOT NULL DEFAULT 0.0,
-    entry_slippage_bps REAL NOT NULL DEFAULT 0.0
+    entry_slippage_bps REAL NOT NULL DEFAULT 0.0,
+    partial_taken INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS orders (
@@ -54,7 +55,8 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL,
     ts_ms INTEGER NOT NULL,
     ref_price REAL NOT NULL DEFAULT 0.0,
-    slippage_bps REAL NOT NULL DEFAULT 0.0
+    slippage_bps REAL NOT NULL DEFAULT 0.0,
+    idempotency_key TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS trades (
@@ -143,6 +145,37 @@ CREATE TABLE IF NOT EXISTS tuning_runs (
 
 CREATE INDEX IF NOT EXISTS idx_tuning_runs_sid_ts
     ON tuning_runs (strategy_id, ts_ms DESC);
+
+CREATE TABLE IF NOT EXISTS exit_marks (
+    trade_id TEXT PRIMARY KEY,
+    instrument_key TEXT NOT NULL,
+    closed_ms INTEGER NOT NULL,
+    side TEXT NOT NULL,
+    exit_price REAL NOT NULL,
+    observed_ms INTEGER,
+    move_bps REAL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_exit_marks_time ON exit_marks(closed_ms);
+
+CREATE TABLE IF NOT EXISTS blocked_marks (
+    signal_id TEXT NOT NULL,
+    blocked_ms INTEGER NOT NULL,
+    instrument_key TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    side TEXT NOT NULL,
+    ref_price REAL NOT NULL,
+    observed_ms INTEGER,
+    move_bps REAL,
+    PRIMARY KEY (signal_id, blocked_ms)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_blocked_marks_time ON blocked_marks(blocked_ms);
+
+CREATE TABLE IF NOT EXISTS risk_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_ts_ms INTEGER NOT NULL
+) STRICT;
 """
 
 
@@ -191,10 +224,12 @@ class DeskStore:
                 ("exit_plan_json", "TEXT NOT NULL DEFAULT ''"),
                 ("entry_charges", "REAL NOT NULL DEFAULT 0.0"),
                 ("entry_slippage_bps", "REAL NOT NULL DEFAULT 0.0"),
+                ("partial_taken", "INTEGER NOT NULL DEFAULT 0"),
             ],
             "orders": [
                 ("ref_price", "REAL NOT NULL DEFAULT 0.0"),
                 ("slippage_bps", "REAL NOT NULL DEFAULT 0.0"),
+                ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
             ],
             "trades": [
                 ("strategy_id", "TEXT NOT NULL DEFAULT ''"),
@@ -224,6 +259,15 @@ class DeskStore:
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_position_id "
                 "ON trades (position_id) WHERE position_id != ''"
+            )
+            conn.execute("DROP INDEX IF EXISTS idx_positions_unique_strategy")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_unique_strategy_inst_dir "
+                "ON positions (strategy_id, instrument_key, direction) WHERE strategy_id != ''"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency "
+                "ON orders (idempotency_key) WHERE idempotency_key != ''"
             )
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> int:

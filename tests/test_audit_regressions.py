@@ -7,10 +7,12 @@ import math
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
+from config import ROOT_DIR, Settings
 from core.clock import now_ms
-from core.models import ContractSpec, ExitPlan, Order, Signal, Tick
+from core.models import BookSnapshot, ContractSpec, ExitPlan, Order, Signal, Tick
 from core.store import DeskStore
 from daemon import CryptoDeskDaemon
 from dashboard.app import create_app
@@ -860,3 +862,212 @@ def test_position_book_governor_ipc_dashboard_and_daemon_hardening(
         "digest",
         "status",
     }
+
+
+def test_single_writer_engine_lock_and_db_idempotency(tmp_path: Path) -> None:
+    import sqlite3
+
+    from core.models import Order
+
+    data_dir = tmp_path / "lock_data"
+    cache_dir = tmp_path / "lock_cache"
+    d1 = CryptoDeskDaemon(data_dir=data_dir, cache_dir=cache_dir)
+    d2 = CryptoDeskDaemon(data_dir=data_dir, cache_dir=cache_dir)
+
+    d1.acquire_engine_lock()
+    try:
+        with pytest.raises(RuntimeError):
+            d2.acquire_engine_lock()
+    finally:
+        d1.release_engine_lock()
+
+    # Now d2 can acquire after d1 released
+    d2.acquire_engine_lock()
+    d2.release_engine_lock()
+
+    # DB uniqueness enforces at most one open position per strategy and unique order idempotency_key
+    ts = now_ms()
+    spec = d1.resolver.resolve_perpetual("BTC")
+    sig = Signal(
+        signal_id="s_idem_1",
+        strategy_id="btc_fut_inside_bar_4h",
+        instrument_key=spec.instrument_key,
+        side="BUY",
+        qty=1,
+        ref_price=50_000.0,
+        ts_ms=ts,
+        exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.04),
+        underlying="BTC",
+        direction="BULL",
+        instrument_type="FUTURES",
+    )
+    ord1 = Order(
+        order_id="ord_idem_1",
+        signal_id="s_idem_1",
+        instrument_key=spec.instrument_key,
+        side="BUY",
+        qty=1,
+        price=50_000.0,
+        charges=10.0,
+        status="FILLED",
+        ts_ms=ts,
+    )
+    idem_key = d1._signal_idempotency_key(sig)
+    d1.position_book.open_position(sig, ord1, spec=spec, idempotency_key=idem_key)
+
+    ord2 = Order(
+        order_id="ord_idem_2",
+        signal_id="s_idem_2",
+        instrument_key=spec.instrument_key,
+        side="BUY",
+        qty=1,
+        price=50_000.0,
+        charges=10.0,
+        status="FILLED",
+        ts_ms=ts + 1,
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        d1.position_book.open_position(sig, ord2, spec=spec, idempotency_key=idem_key)
+
+
+def test_sizing_notional_cap_clamp_and_shadow_isolation(tmp_path: Path) -> None:
+    daemon = CryptoDeskDaemon(
+        settings=Settings(paper_capital_pool=50_000.0, shadow_capital_pool=50_000.0),
+        data_dir=tmp_path / "sz_data",
+        cache_dir=tmp_path / "sz_cache",
+        plugins_dir=ROOT_DIR / "strategy" / "plugins",
+    )
+    daemon.bootstrap_universe(fetch_live_products=False)
+
+    btc_spec = ContractSpec(
+        instrument_key="DELTA_PERP:BTCUSD",
+        exchange="DELTA_INDIA",
+        underlying="BTC",
+        trading_symbol="BTCUSD",
+        instrument_type="FUTURES",
+        contract_value=0.001,
+        position_size_limit=100,
+    )
+    tight_ep = ExitPlan(sl_pct=0.0055, target_pct=0.014)
+    ts = now_ms()
+    sig_full = Signal(
+        "s_cap_1", "btc_fut_trend_breakout_sh_v1", btc_spec.instrument_key, "SELL", 1, 47_000.0, ts,
+        meta={"size_mult": "1.0"}, exit_plan=tight_ep, underlying="BTC", direction="BEAR",
+    )
+    sig_half = Signal(
+        "s_cap_half", "btc_fut_trend_breakout_sh_v1", btc_spec.instrument_key, "SELL", 1, 47_000.0, ts,
+        meta={"size_mult": "0.5"}, exit_plan=tight_ep, underlying="BTC", direction="BEAR",
+    )
+    sig_over = Signal(
+        "s_cap_over", "btc_fut_trend_breakout_sh_v1", btc_spec.instrument_key, "SELL", 1, 47_000.0, ts,
+        meta={"size_mult": "2.0"}, exit_plan=tight_ep, underlying="BTC", direction="BEAR",
+    )
+
+    q_full = daemon._size_signal_for_capital(sig_full, btc_spec, is_shadow=True).qty
+    q_half = daemon._size_signal_for_capital(sig_half, btc_spec, is_shadow=True).qty
+    q_over = daemon._size_signal_for_capital(sig_over, btc_spec, is_shadow=True).qty
+
+    # 1.5x notional cap on ₹50,000 = ₹75,000 -> at $47,000 (₹3,995/lot), max 18 lots (not 37-38)
+    assert q_full == 18
+    assert q_half == 9
+    assert q_over <= q_full
+
+    # Saturate MAIN position_book margin; SHADOW sizing must stay isolated and unaffected
+    main_sig = Signal(
+        "s_main_lock", "btc_fut_inside_bar_4h", btc_spec.instrument_key, "BUY", 230, 47_000.0, ts,
+        exit_plan=ExitPlan(sl_pct=0.025, target_pct=0.06), underlying="BTC", direction="BULL",
+    )
+    main_ord = Order(
+        order_id="ord_main_lock", signal_id="s_main_lock", instrument_key=btc_spec.instrument_key,
+        side="BUY", qty=230, price=47_000.0, charges=10.0, status="FILLED", ts_ms=ts,
+    )
+    daemon.position_book.open_position(main_sig, main_ord, spec=btc_spec)
+    q_shadow_after_main_full = daemon._size_signal_for_capital(sig_full, btc_spec, is_shadow=True).qty
+    assert q_shadow_after_main_full == q_full
+
+
+def test_blocker_triage_soft_scaling_and_option_direction(tmp_path: Path) -> None:
+    daemon = CryptoDeskDaemon(
+        settings=Settings(paper_lenient_mode=False),
+        data_dir=tmp_path / "blk_data",
+        cache_dir=tmp_path / "blk_cache",
+        plugins_dir=ROOT_DIR / "strategy" / "plugins",
+    )
+    daemon.bootstrap_universe(fetch_live_products=False)
+    daemon._last_data_ts_ms = now_ms()
+    ts = now_ms()
+
+    daemon._regime_1h["BTC"] = {"trend": "BEAR", "ema_gap_pct": -0.0028, "atr_pct": 0.004, "ts_ms": ts}
+    daemon._regime_1h["ETH"] = {"trend": "BEAR", "ema_gap_pct": -0.0010, "atr_pct": 0.004, "ts_ms": ts}
+
+    eth_spec = daemon.resolver.resolve_perpetual("ETH")
+    daemon._books[eth_spec.instrument_key] = BookSnapshot(
+        instrument_key=eth_spec.instrument_key,
+        bid_prices=(1450.0,), bid_qtys=(500,), ask_prices=(1450.5,), ask_qtys=(500,), ts_ms=ts,
+    )
+
+    # Mild counter-trend (-0.28% BTC gap, -0.10% ETH gap) soft-scales 0.5x x 0.5x instead of blocking
+    sig_soft = Signal(
+        "s_soft_1", "eth_fut_inside_bar_4h", eth_spec.instrument_key, "BUY", 1, 1450.25, ts,
+        exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.05, max_spread_bps=15.0, min_top_book_qty=100),
+        underlying="ETH", direction="BULL", instrument_type="FUTURES",
+    )
+    pos_soft, reason_soft = daemon._process_signal(sig_soft)
+    assert pos_soft is not None and reason_soft == "OK"
+
+    # Opposite-direction ETH option allowed while same-direction is still blocked
+    opt_ce = ContractSpec(
+        instrument_key="DELTA_OPT:C-ETH-1460-141226", exchange="DELTA_INDIA", underlying="ETH",
+        trading_symbol="C-ETH-1460-141226", instrument_type="OPTIONS", contract_value=0.01,
+        maker_fee_rate=0.0001, taker_fee_rate=0.0001,
+    )
+    opt_pe = ContractSpec(
+        instrument_key="DELTA_OPT:P-ETH-1460-141226", exchange="DELTA_INDIA", underlying="ETH",
+        trading_symbol="P-ETH-1460-141226", instrument_type="OPTIONS", contract_value=0.01,
+        maker_fee_rate=0.0001, taker_fee_rate=0.0001,
+    )
+    daemon.resolver._specs_by_key[opt_ce.instrument_key] = opt_ce
+    daemon.resolver._specs_by_key[opt_pe.instrument_key] = opt_pe
+    open_opt_sig = Signal(
+        "s_opt_long", "eth_opt_momentum", opt_ce.instrument_key, "BUY", 10, 25.0, ts,
+        exit_plan=ExitPlan(sl_pct=0.29, target_pct=0.61), underlying="ETH", direction="BULL",
+        instrument_type="OPTIONS",
+    )
+    open_opt_ord = Order(
+        order_id="ord_opt_l", signal_id="s_opt_long", instrument_key=opt_ce.instrument_key,
+        side="BUY", qty=10, price=25.0, charges=5.0, status="FILLED", ts_ms=ts,
+    )
+    daemon.position_book.open_position(open_opt_sig, open_opt_ord, spec=opt_ce)
+
+    opp_dir_sig = Signal(
+        "s_opt_short", "eth_opt_iron_condor_24h", opt_ce.instrument_key, "SELL", 10, 25.0, ts + 1000,
+        meta={"order_type": "MAKER"}, exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
+        underlying="ETH", direction="BEAR", instrument_type="OPTIONS",
+    )
+    blk_opp, _, _ = daemon._check_strategy_filters(opp_dir_sig, opt_ce)
+    assert blk_opp is None
+
+    same_dir_sig = Signal(
+        "s_opt_same", "eth_opt_iron_condor_24h", opt_pe.instrument_key, "SELL", 10, 25.0, ts + 2000,
+        meta={"order_type": "MAKER"}, exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
+        underlying="ETH", direction="BULL", instrument_type="OPTIONS",
+    )
+    blk_same, _, _ = daemon._check_strategy_filters(same_dir_sig, opt_pe)
+    assert blk_same == "OPT_UNDERLYING_ALREADY_OPEN"
+
+    # Cheap BTC option with >3.5% RT fee-to-premium is caught by recalibrated OPT_FEE_DRAG_TOO_HIGH
+    btc_opt = ContractSpec(
+        instrument_key="DELTA_OPT:C-BTC-48000-141226", exchange="DELTA_INDIA", underlying="BTC",
+        trading_symbol="C-BTC-48000-141226", instrument_type="OPTIONS", contract_value=0.001,
+        maker_fee_rate=0.0001, taker_fee_rate=0.0001,
+    )
+    daemon._last_ticks["DELTA_PERP:BTCUSD"] = Tick(
+        instrument_key="DELTA_PERP:BTCUSD", ltp=48_000.0, spot_price=48_000.0, ts_ms=ts
+    )
+    cheap_opt_sig = Signal(
+        "s_cheap_opt", "btc_opt_gamma_squeeze", btc_opt.instrument_key, "BUY", 100, 195.0, ts,
+        exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735), underlying="BTC", direction="BULL",
+        instrument_type="OPTIONS",
+    )
+    blk_fee, _, _ = daemon._check_strategy_filters(cheap_opt_sig, btc_opt)
+    assert blk_fee is not None and blk_fee.startswith("OPT_FEE_DRAG_TOO_HIGH:")

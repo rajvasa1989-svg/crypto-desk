@@ -30,13 +30,21 @@ from ml_meta_filter import IMPORT_ORDER_VERIFIED, MLMetaFilter, StateIntegrityEr
 from strategy.plugins._engines import OptionsIronCondorStrategy
 
 EXPECTED_ACTIVE_PAPER: set[str] = {
+    "btc_fut_trend_breakout_sh_tight",
+    "eth_fut_trend_breakout_sh_v1",
+    "doge_fut_vol_squeeze",
     "aave_fut_vol_squeeze",
     "btc_fut_inside_bar_4h",
+    "btc_fut_liq_flush_springboard_1h",
+    "btc_fut_monday_lowvol_trap_4h",
     "btc_opt_iron_condor_24h",
     "doge_fut_funding_clv_1h",
     "eth_fut_inside_bar_4h",
+    "eth_fut_oi_leverage_momentum_4h",
     "eth_opt_iron_condor_24h",
     "slvon_fut_basis_spot_1h",
+    "sol_fut_basis_snapback_1h",
+    "sol_fut_climax_spike_fade_5m",
     "xaut_fut_basis_spot_4h",
     "xaut_opt_iron_condor_24h",
     "xrp_fut_oi_momentum_1h",
@@ -105,7 +113,7 @@ def test_chronos_before_lightgbm_import_order_and_subprocess_safety() -> None:
 def test_all_50_strategies_intact_and_upgraded_in_place() -> None:
     plugins_dir = ROOT_DIR / "strategy" / "plugins"
     toml_files = sorted(plugins_dir.glob("*.toml"))
-    assert len(toml_files) == 50
+    assert len(toml_files) == 55
 
     active_paper: set[str] = set()
     active_shadow: set[str] = set()
@@ -137,7 +145,11 @@ def test_all_50_strategies_intact_and_upgraded_in_place() -> None:
             assert int(cfg["params"]["expiry_hour_utc"]) == 12
 
     assert active_paper == EXPECTED_ACTIVE_PAPER
-    assert len(active_shadow) >= 9
+    assert active_shadow == {
+        "aave_fut_basis_clv_1h", "btc_fut_trend_breakout_sh_v1", "doge_fut_fakeout_trap_2h",
+        "eth_fut_squeeze_funding_clv_1h", "ltc_fut_basis_clv_1h", "slvon_fut_fakeout_trap_2h",
+        "sol_fut_cx_eth_btc_mom_1h", "xrp_fut_oi_momentum_4h",
+    }
     assert len(disabled_crude) >= 1
     assert len(disabled_zec) >= 1
 

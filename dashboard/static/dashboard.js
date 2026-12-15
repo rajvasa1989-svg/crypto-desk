@@ -392,18 +392,14 @@
     const unitInr = qty * cv * usdInr;
     const stopInProfit = (isBuy && sl > entry) || (!isBuy && sl < entry);
     const trailArmed = Boolean(pos.trail_active);
-    const lockedInr = pos.locked_profit_inr != null
-      ? Math.round(Number(pos.locked_profit_inr))
-      : (stopInProfit ? Math.round(Math.abs(sl - entry) * unitInr) : 0);
-
     let markPct = null;
     let subHtml = "";
     let statePill = '<span class="pill pill-muted">Open Risk</span>';
     if (trailArmed || stopInProfit) {
       markPct = pctOf(sl);
-      const floorTxt = lockedInr > 0 ? `+₹${lockedInr.toLocaleString("en-IN")}` : "BE";
+      const floorTxt = fmtInr((isBuy ? sl - entry : entry - sl) * unitInr, true);
       statePill = `<span class="pill pill-green">${trailArmed ? "Trailing" : "BE Lock"}</span>`;
-      subHtml = `<div class="pos-rail-sub locked"><span>Protected · Won't lose beyond ${floorTxt}</span><span>Floor ${fmtPx(sl)}</span></div>`;
+      subHtml = `<div class="pos-rail-sub locked"><span>Gross at stop ≈ ${floorTxt}</span><span>Stop ${fmtPx(sl)}</span></div>`;
     } else if ((pos.trail_trigger_price || (trailAct > 0 && entry > 0))) {
       const trailTriggerPx = Number(pos.trail_trigger_price || (isBuy ? entry * (1 + trailAct) : entry * (1 - trailAct)));
       markPct = pctOf(trailTriggerPx);
@@ -414,7 +410,7 @@
         plannedFloor = Math.max(0, Math.round(diff * unitInr));
       }
       statePill = '<span class="pill pill-amber">Watch Lock</span>';
-      subHtml = `<div class="pos-rail-sub armed-watch" title="Crossing ${fmtPx(trailTriggerPx)} arms trailing stop with guaranteed floor +₹${plannedFloor}"><span>Lock @ ${fmtPx(trailTriggerPx)}</span><span>Floors +₹${plannedFloor.toLocaleString("en-IN")}</span></div>`;
+      subHtml = `<div class="pos-rail-sub armed-watch" title="Estimated gross P&L at the initial trailing stop. Actual fills depend on liquidity, fees and slippage."><span>Trail @ ${fmtPx(trailTriggerPx)}</span><span>Est. gross +₹${plannedFloor.toLocaleString("en-IN")}</span></div>`;
     }
 
     const slLabel = trailArmed || stopInProfit ? `SL* ${fmtPx(sl)}` : `SL ${fmtPx(sl)}`;
@@ -471,7 +467,11 @@
       pendingBoot = "";
       pendingFiles = "";
     }
-    if (snap.code_changed) {
+    const staticOnly = snap.changed_files?.length && snap.changed_files.every(f => /\.(js|css|html)$/.test(f));
+    if (staticOnly) {
+      // Static assets are served directly from disk. No engine restart is required.
+      ccBanner.classList.add("hidden");
+    } else if (snap.code_changed) {
       const files = (snap.changed_files || []).join(", ");
       if (curBoot) {
         try {
@@ -659,6 +659,23 @@
       return;
     }
     state.currentDigest = d;
+    const research = d.research;
+    const simDetails = research ? `
+      <details class="qd-details">
+        <summary><span class="qd-det-title">Paper research · rejected signals</span>
+          <span class="qd-det-preview">${Number(research.started)} started · ${Number(research.skipped)} skipped ·
+            ${Number(research.open_rejected)} open</span></summary>
+        <div class="qd-det-body">
+          <div>Independent simulations closed in 24h · excluded from paper P&amp;L</div>
+          <ul class="qd-list">${research.simulated.map(x =>
+            `<li>${esc(x.reason)} · ${x.wins}/${x.n} profitable · ${fmtInr(x.net,true)} net · ${fmtInr(x.mean_margin)} mean margin</li>`
+          ).join("") || "<li>Awaiting exits</li>"}</ul>
+          <div>Options · ${research.option_pass} passed · ${Object.entries(research.option_blocks).map(
+            ([name,n]) => esc(name) + " × " + n).join(" · ") || "No blocks"}</div>
+          <div>Paper exit giveback · ${research.giveback.map(x => esc(x.reason) + " " + x.points + " pp").join(" · ") || "Awaiting observations"}</div>
+          <div>90-day review · ${research.reviews.map(x => esc(x.ledger + " " + x.strategy + " " + x.action)).join(" · ") || "Collecting evidence"}</div>
+        </div>
+      </details>` : "";
     const t1 = d.tier1 || {};
     const t2 = d.tier2 || {};
     const sc = t2.scorecard || {};
@@ -891,6 +908,7 @@
       </div>
 
       ${winStrip}
+      ${simDetails}
 
       <section id="qdSecForensics" class="qd-forensics-wrap">
         <div class="qd-sec-lbl">Tier 3 · On-Demand Deep Forensics</div>
@@ -997,6 +1015,16 @@
   function updateFeedAlertPopup(feed) {
     const pop = $("feedAlertPopup");
     if (!pop) return;
+    const heartbeat = Number(feed.engine_heartbeat_ms || 0);
+    const processed = Number(feed.last_processed_ms || 0);
+    if (heartbeat && Date.now() - heartbeat > 15000) {
+      showFeedPopup("Engine heartbeat delayed", "The dashboard is responding, but engine updates are overdue.");
+      return;
+    }
+    if (feed.connected && processed && feed.last_data_ts_ms - processed > 30000) {
+      showFeedPopup("Tick processing stalled", "Market data is arriving but the engine has stopped processing ticks.");
+      return;
+    }
     if (feed.cancel_only?.length === 11 && Date.now() - feed.status_checked_ms <= 120000 && feed.ws_connected) {
       pop.classList.add("hidden");
       return;
@@ -1107,15 +1135,15 @@
     const pausedSet = new Set(risk.paused_underlyings || []);
 
     const initCap = Number(risk.initial_capital || 50000);
-    const rollCap = Number(risk.rolling_capital || 50000);
-    const usableCap = Number(risk.usable_capital || 47500);
+    const rollCap = Number(risk.rolling_capital ?? initCap);
+    const usableCap = Number(risk.usable_capital ?? 0);
     const openCnt = (snap.positions || []).length;
     const openUnreal = Number(risk.unrealized_pnl || 0);
     const settledNet = rollCap - initCap;
     const retPct = initCap > 0 ? (settledNet / initCap) * 100 : 0;
 
     $("kpiCapital").textContent = fmtInr(rollCap);
-    $("kpiCapitalSub").textContent = `Usable (95%): ${fmtInr(usableCap)} · Settled vs ${fmtInr(initCap)}: ${retPct >= 0 ? "+" : ""}${retPct.toFixed(1)}%`;
+    $("kpiCapitalSub").textContent = `Usable (${rollCap > 0 ? (100 * usableCap / rollCap).toFixed(1) : "0"}%): ${fmtInr(usableCap)} · Settled vs ${fmtInr(initCap)}: ${retPct >= 0 ? "+" : ""}${retPct.toFixed(1)}%`;
 
     const realPnl = Number(risk.daily_realized_pnl || 0);
     const dayPnl = Number(risk.daily_total_pnl || 0);
@@ -1126,7 +1154,7 @@
     $("kpiTodayPnl").textContent = fmtInr(dayPnl, true);
     $("kpiTodayPnl").className = "hero-pnl-val " + pnlCls(dayPnl);
     if (openCnt > 0 || Math.abs(openUnreal) >= 0.01) {
-      $("kpiTodaySub").textContent = `Closed ${fmtInr(realPnl, true)} + Open ${fmtInr(openUnreal, true)} · ${dayWr}% WR`;
+      $("kpiTodaySub").textContent = `Settled ${fmtInr(realPnl, true)} + Open gross ${fmtInr(openUnreal, true)} · ${dayWr}% WR`;
     } else {
       $("kpiTodaySub").textContent = `${dayClosed} closed · ${dayWins}W / ${dayLosses}L (${dayWr}% WR)`;
     }
@@ -1135,7 +1163,7 @@
     const dbt = kpis.day_by_type || {};
     const futRec = dbt.FUTURES || { trades: 0, wins: 0, losses: 0, realized_pnl: 0, unrealized_pnl: 0, open_count: 0 };
     const optRec = dbt.OPTIONS || { trades: 0, wins: 0, losses: 0, realized_pnl: 0, unrealized_pnl: 0, open_count: 0 };
-    const futNet = Number(futRec.realized_pnl || 0) + Number(futRec.unrealized_pnl || 0);
+    const futNet = !optRec.trades && !optRec.open_count && !optRec.realized_pnl ? dayPnl : Number(futRec.realized_pnl || 0) + Number(futRec.unrealized_pnl || 0);
     const optNet = Number(optRec.realized_pnl || 0) + Number(optRec.unrealized_pnl || 0);
     const maxEngAbs = Math.max(Math.abs(futNet), Math.abs(optNet), 1);
     const renderEngineCell = (prefix, rec, netVal) => {
@@ -1181,7 +1209,14 @@
     const utilPct = Number(risk.util_pct || 0);
     $("kpiMargin").textContent = fmtInr(usedMargin);
     $("kpiUtilPct").textContent = `${utilPct.toFixed(1)}%`;
-    $("kpiMarginSub").textContent = `Free usable: ${fmtInr(Math.max(0, usableCap - usedMargin))}`;
+    const marks = snap.gate_funnel?.blocked_marks_24h || {};
+    $("kpiMarginSub").textContent = [
+      `Idle ${fmtInr(Math.max(0, usableCap - usedMargin))}`,
+      `Exposure ${fmtInr(risk.total_notional_inr || 0)} (${Number(risk.effective_leverage || 0).toFixed(2)}×)`,
+      risk.paper_allocation_trial ? "Paper sizing trial" : "",
+      marks.blocked ? `24h · ${marks.blocked} tracked blocks` : "",
+      marks.observed ? `${marks.favorable}/${marks.observed} favorable at 15m (gross)` : ""
+    ].filter(Boolean).join(" · ");
     if (utilPct >= 85) setCardAlert("alertMargin", "red", `High utilization (${utilPct.toFixed(0)}%)`);
     else if (utilPct >= 70) setCardAlert("alertMargin", "amber", `Elevated margin (${utilPct.toFixed(0)}%)`);
     else setCardAlert("alertMargin", "", "");
@@ -1213,7 +1248,7 @@
     const openRiskPct = Number(risk.open_risk_util_pct || 0);
     $("kpiLossBuf").textContent = fmtInr(remBuf);
     $("kpiLossBuf").className = "rail-val " + (usedPct > 70 ? "neg" : usedPct > 35 ? "warn" : "pos");
-    $("kpiLossBufSub").textContent = `${usedPct.toFixed(0)}% SL used · Open Risk: ${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`;
+    $("kpiLossBufSub").textContent = `${usedPct.toFixed(0)}% SL used · Open risk ${openRiskPct.toFixed(0)}%: ${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`;
     const slCardEl = $("kpiLossBuf").closest(".rail-card");
     if (slCardEl) {
       slCardEl.className = "card rail-card " + (usedPct >= 75 ? "accent-red" : usedPct >= 35 ? "accent-amber" : "accent-green");
@@ -1230,13 +1265,13 @@
 
     // Desk Pulse & Streak (#kpiCorr DOM ID preserved)
     const ft = snap.funding_telemetry || {};
-    const sortedTrades = [...(snap.trades || [])].sort(
+    const sortedTrades = (snap.trades || []).filter(t => t.position_net_inr != null).sort(
       (a, b) => Number(b.closed_ts_ms || 0) - Number(a.closed_ts_ms || 0)
     );
     let streakCount = 0;
     let streakType = "FLAT";
     for (let i = 0; i < sortedTrades.length; i++) {
-      const np = Number(sortedTrades[i].net_pnl || 0);
+      const np = Number(sortedTrades[i].position_net_inr || 0);
       if (np === 0) continue;
       const curType = np > 0 ? "W" : "L";
       if (streakType === "FLAT") {
@@ -1344,7 +1379,7 @@
         const losses = Math.max(0, totalTrades - wins);
         const net = Number(u.net_pnl || 0) + Number(u.unrealized_pnl || 0);
         const wr = totalTrades ? ((wins / totalTrades) * 100).toFixed(0) : "0";
-        const fnd = m.funding_rate != null ? `${(Number(m.funding_rate) * 100).toFixed(4)}%` : "0.0100%";
+        const fnd = m.funding_rate != null ? `${(Number(m.funding_rate) * 100).toFixed(4)}%` : "—";
 
         const posOnU = allPos.filter((p) => p.underlying === u.underlying);
         const openByStrat = new Map();
@@ -1370,6 +1405,21 @@
         let badgeText = isOffSession ? "OFF SESSION · Closed" : isPaused ? "PAUSED · Entries halted" : "IDLE · Watching bars";
         let badgeRightHtml = "";
         let liveInLoss = false;
+        const heldRows = posOnU.map(p => {
+          const isCondorProxy = p.strategy_id.includes("iron_condor");
+          const phase = p.partial_taken ? "Runner" : p.trail_active ? "Trailing" : "Open";
+          const stopRisk = p.stop_risk_inr == null ? "—" : fmtInr(p.stop_risk_inr);
+          return `<section class="position-detail">
+            <div><strong>${esc(p.side)} × ${Number(p.qty)} · ${isCondorProxy ? "Single leg" : esc(p.instrument_type)}</strong>
+            <span>${phase} · ${fmtHold(p.opened_ts_ms)}</span></div>
+            <div><span>Entry → last</span><strong>${fmtPx(p.entry_price)} → ${fmtPx(p.last_price)}</strong></div>
+            <div><span>Stop / target</span><strong>${p.stop_price ? fmtPx(p.stop_price) : "—"} / ${p.target_price ? fmtPx(p.target_price) : "—"}</strong></div>
+            <div><span>Margin / stop risk</span><strong>${fmtInr(p.margin_used_inr)} / ${stopRisk}</strong></div>
+            <div title="Open P&L less remaining entry fees plus funding. Exit costs excluded."><span>After fees & funding*</span>
+              <strong class="${pnlCls(p.pnl_before_exit_inr)}">${fmtInr(p.pnl_before_exit_inr, true)}</strong></div>
+            <small>*Before exit costs · ${esc(p.strategy_id)}</small>
+          </section>`;
+        }).join("");
         const hasLivePos = posOnU.length > 0 || myScan.some((r) => r.status === "IN_POSITION");
         if (hasLivePos) {
           if (posOnU.length > 0) {
@@ -1412,15 +1462,18 @@
 
         const tickFresh = m.ts_ms && Date.now() - m.ts_ms < 15000;
         const bookFresh = m.book_ts_ms && Date.now() - m.book_ts_ms < 15000;
+        if (!hasLivePos && !isPaused && !myStrats.some(s => s.enabled)) {
+          badgeText = "No enabled paper strategies";
+        }
         const pillsHtml = myStrats
           .map((s) => {
-            const shortName = s.strategy_id.replace(`${u.underlying.toLowerCase()}_`, "").replace(/_/g, " ");
+            const shortName = s.strategy_id.replace(`${u.underlying.toLowerCase()}_`, "").replace("_sh_", "_trial_").replace(/_/g, " ");
             const tagCls = s.instrument_type === "OPTIONS" ? "opt" : "fut";
-            const isLive = !isOffSession && s.enabled && openByStrat.has(s.strategy_id);
+            const isLive = openByStrat.has(s.strategy_id);
             const liveStratPnl = isLive ? Number(openByStrat.get(s.strategy_id) || 0) : 0;
             const livePillCls = liveStratPnl < 0 ? "on live-loss" : "on live";
-            const pillStateCls = !s.enabled ? "off" : isLive ? livePillCls : "on idle";
-            const stateHint = !s.enabled ? "OFF" : isLive ? `LIVE (${fmtInr(liveStratPnl, true)})` : "STANDBY";
+            const pillStateCls = isLive ? livePillCls : s.enabled ? "on idle" : "off";
+            const stateHint = isLive ? `PAPER OPEN (${fmtInr(liveStratPnl, true)})` : s.enabled ? "STANDBY" : "OFF";
             const pr = s.params || {};
             const ordTag = pr.order_type === "MAKER" ? " · MKR" : "";
             const szTag = pr.size_mult && Number(pr.size_mult) !== 1 ? ` · ${Number(pr.size_mult).toFixed(1)}x` : "";
@@ -1471,6 +1524,7 @@
               <div class="lane-meta-item" title="Win rate: ${wr}%"><span>Trades · W / L</span><strong>${totalTrades} · <span class="wl-win">${wins}W</span> / <span class="wl-loss">${losses}L</span></strong></div>
               <div class="lane-meta-item"><span>Fees + Funding</span><strong>${fmtInr((u.charges || 0) + (u.funding_paid || 0))}</strong></div>
             </div>
+            ${heldRows}
             <div class="strat-strip">${pillsHtml}</div>
           </div>`;
       })
@@ -1506,18 +1560,21 @@
             const notional = p.notional_inr != null ? Number(p.notional_inr) : (Number(p.entry_price || 0) * qty * Number(p.contract_value || 1) * usdInr);
             const levX = p.leverage_x != null ? Number(p.leverage_x) : (isOpt ? 1.0 : 20.0);
             const marginUsed = p.margin_used_inr != null ? Number(p.margin_used_inr) : (isOpt ? notional : notional / Math.max(1, levX));
-            const levLabel = isOpt ? "1x Premium" : `${levX.toFixed(1)}x Margin`;
+            const levLabel = isOpt ? (isBuy ? "Premium" : "Est. collateral") : `${levX.toFixed(1)}x Margin`;
             return `
           <tr data-pid="${esc(p.position_id)}">
             <td><strong>${esc(p.instrument_key)}</strong><div class="sub-cell"><span class="side-pill ${isBuy ? "side-pill-long" : "side-pill-short"}">${typeShort} · ${dirWord}</span> · ×${qty}</div></td>
             <td>${esc(p.underlying)}</td>
-            <td>${esc(p.strategy_id)}</td>
-            <td class="num"><strong>${fmtInr(marginUsed)}</strong><div class="sub-cell">${levLabel} · ${fmtInr(notional)} notl</div></td>
+            <td>${esc(p.strategy_id)}<div class="sub-cell">${p.partial_taken ? "Runner · " : ""}${p.trail_active ? "Trailing" : "Initial management"}</div></td>
+            <td class="num"><strong>${fmtInr(marginUsed)}</strong><div class="sub-cell">${levLabel} · ${fmtInr(notional)} notional</div>
+            <div class="sub-cell">Stop risk ${p.stop_risk_inr == null ? "—" : fmtInr(p.stop_risk_inr)}</div></td>
             <td>${buildPriceRail(p)}</td>
             <td class="num"><span class="${pnlCls(rVal)}">${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R</span><div class="sub-cell">MFE ${mfeVal.toFixed(2)}%</div></td>
             <td class="num ${pnlCls(p.funding_accrued)}">${fmtInr(p.funding_accrued, true)}</td>
             <td class="num">${fmtHold(p.opened_ts_ms)}</td>
-            <td class="num ${pnlCls(p.unrealized_pnl)}"><strong>${fmtInr(p.unrealized_pnl, true)}</strong></td>
+            <td class="num ${pnlCls(p.unrealized_pnl)}"><strong>${fmtInr(p.unrealized_pnl, true)}</strong>
+            <div class="sub-cell" title="Includes entry charges and accrued funding. Excludes exit fees and slippage.">Before exit ${fmtInr(p.pnl_before_exit_inr, true)}</div>
+            <div class="sub-cell">Entry fees ${fmtInr(p.entry_charges)} · ${Number(p.entry_slippage_bps || 0).toFixed(1)} bps slip</div></td>
             <td class="num"><button class="btn btn-sm btn-danger-subtle btn-close-pos" data-pid="${esc(p.position_id)}" type="button">Exit</button></td>
           </tr>`;
           })
@@ -1563,7 +1620,7 @@
                 <tr><td>Spread</td><td class="num">${Number(m.spread_bps || 0).toFixed(1)} bps</td></tr>
                 <tr><td>Basis (Mark-Spot)</td><td class="num ${Math.abs(Number(m.basis_bps || 0)) >= 10 ? "warn" : pnlCls(m.basis_bps)}">${Number(m.basis_bps || 0) >= 0 ? "+" : ""}${Number(m.basis_bps || 0).toFixed(1)} bps</td></tr>
                 <tr><td>L2 Depth</td><td class="num"><div class="depth-cell"><span>${depthText}</span><div class="depth-bar"><div class="depth-bid-seg" style="width:${bidPct}%"></div><div class="depth-ask-seg" style="width:${100 - bidPct}%"></div></div></div></td></tr>
-                <tr><td>8h Funding</td><td class="num">${m.funding_rate != null ? (Number(m.funding_rate) * 100).toFixed(4) + "%" : "0.0100%"}</td></tr>
+                <tr><td>8h Funding</td><td class="num">${m.funding_rate != null ? (Number(m.funding_rate) * 100).toFixed(4) + "%" : "—"}</td></tr>
               </tbody>
             </table>
           </div>`;
@@ -2068,7 +2125,41 @@
     }
   }
 
+  function renderPaperResearch(snap) {
+    const r = snap.paper_research;
+    if (!r?.as_of_ms || !$("researchStatus")) return;
+    const age = Math.max(0, Math.floor((snap.ts_ms - r.as_of_ms) / 1000));
+    const errors = Number(snap.feed?.research_errors || 0);
+    $("researchStatus").textContent = (age > 180 ? "Stale · " : "") + age + "s ago" +
+      (errors ? " · " + errors + " research errors" : "");
+    $("researchStatus").className = "pill " + (age > 180 || errors ? "pill-amber" : "pill-muted");
+    const root = $("researchSummary");
+    if (root.dataset.report === String(r.as_of_ms)) return;
+    const counts = obj => Object.entries(obj || {}).map(([key,n]) => key.replaceAll("_"," ") + " × " + n).join(" · ");
+    const total = Object.values(r.blocked).reduce((a,b) => a+b,0);
+    root.textContent = total + " paper blocks · " + r.started + " simulations started · " + r.skipped + " skipped · " +
+      r.open_rejected + " open across all days · Results below use exit time";
+    $("rejectedRows").innerHTML = r.simulated.map(x =>
+      `<tr><td>${esc(x.reason)}</td><td>${x.wins} / ${x.n}</td><td class="${x.net >= 0 ? "pos":"neg"}">${fmtInr(x.net,true)}</td>
+       <td>${fmtInr(x.mean_margin)}</td><td>${x.mfe}% / ${x.mae}%</td><td>${esc(counts(x.exits))}</td></tr>`
+    ).join("") || '<tr><td colspan="6">No completed simulations in this window.</td></tr>';
+    $("optionAudit").textContent = r.option_pass + " passed · " + (counts(r.option_blocks) || "No recorded blocks");
+    const f = r.follow_through;
+    $("exitAudit").textContent = (f.n ? f.favorable + "/" + f.n + " continued in favor after 15m · " + f.mean_bps +
+      " bps average signed move" : "Awaiting 15-minute exit observations") + "\n" +
+      r.giveback.map(x => x.reason + " · " + x.points + " pp mean giveback over " + x.n + " final exits with positive MFE").join("\n");
+    $("strategyReview").textContent = (r.reviews.map(x => x.ledger + " · " + x.strategy + " · " + x.action).join("\n") ||
+      "Collecting evidence for strategy reviews.") +
+      "\nReviews are advisory. Paper futures size falls 20% after 25+ trades in a trend if both halves lost money.";
+    $("regimeRows").innerHTML = r.regimes.map(x =>
+      `<tr><td>${esc(x.strategy)}</td><td>${esc(x.trend)}</td><td>${x.n}</td><td>${fmtInr(x.net,true)}</td>
+        <td>${snap.risk?.paper_allocation_trial && x.strategy.includes("_fut_") ? x.factor+"×" : "—"}</td></tr>`
+    ).join("") || '<tr><td colspan="5">Awaiting completed positions.</td></tr>';
+    root.dataset.report = String(r.as_of_ms);
+  }
+
   function renderAnalyticsTab(snap) {
+    renderPaperResearch(snap);
     const attr = snap.attribution || {};
     const diagRows = [...(attr.instrument_diagnostics || [])];
     const statusOrder = { HARMING: 0, WORKING: 1, WATCH: 2, BLOCKED: 3, IDLE_WEEKEND: 4, IDLE: 5 };
@@ -3018,10 +3109,15 @@
       }
     } catch (_e) {}
 
+    const acceptSnapshot = (snap) => {
+      if (!snap || !snap.ts_ms || Date.now() - snap.ts_ms > 15000) return false;
+      if (state.latest?.boot_id === snap.boot_id && state.latest?.ts_ms > snap.ts_ms) return false;
+      render(snap);
+      return true;
+    };
     const pullState = async () => {
       const snap = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(8000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      if (snap) render(snap);
-      return snap;
+      return acceptSnapshot(snap) ? snap : null;
     };
     await pullState().catch((err) => console.error("Dashboard snapshot failed", err));
 
@@ -3039,7 +3135,7 @@
         refreshCsrfToken();
       };
       es.onmessage = (ev) => {
-        try { render(JSON.parse(ev.data)); lastStreamMs = Date.now(); } catch (err) { console.error("Dashboard render failed", err); }
+        try { if (acceptSnapshot(JSON.parse(ev.data))) lastStreamMs = Date.now(); } catch (err) { console.error("Dashboard render failed", err); }
       };
       es.onerror = () => {
         try { es.close(); } catch (_e) {}
@@ -3058,7 +3154,7 @@
     setInterval(async () => {
       if (Date.now() - lastStreamMs > 10000) {
         if (!reconnectTimer && es) connectStream();
-        const snap = await pullState();
+        const snap = await pullState().catch(err => { console.error("Desk recovery failed", err); return null; });
         if (!snap) {
           showFeedPopup("Desk Stream Unreachable", "Live feed and backend status updates stopped responding.");
         }

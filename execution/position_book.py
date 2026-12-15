@@ -4,8 +4,31 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
+from datetime import UTC, datetime
 from typing import Any
+
+_OPT_SYMBOL_RE = re.compile(r"(?:^|:)([CP])-([A-Z0-9]+)-([0-9]+(?:\.[0-9]+)?)-(\d{6})$")
+DEFAULT_OPTION_MAX_HOLD_MIN = 1440.0
+
+
+def parse_option_contract_parts(instrument_key: str) -> tuple[str, str, float, int] | None:
+    """Parse Delta option key like 'DELTA_INDIA:C-BTC-95000-280326' -> (opt_type, underlying, strike, expiry_ts_ms)."""
+    m = _OPT_SYMBOL_RE.search(str(instrument_key or "").upper().strip())
+    if not m:
+        return None
+    opt_type, underlying, strike_s, ddmmyy = m.groups()
+    try:
+        strike = float(strike_s)
+        day = int(ddmmyy[0:2])
+        month = int(ddmmyy[2:4])
+        year = 2000 + int(ddmmyy[4:6])
+        # Delta India options settle at 12:00 UTC on expiry date
+        exp_ts_ms = int(datetime(year, month, day, 12, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    except (ValueError, OverflowError):
+        return None
+    return opt_type, underlying, strike, exp_ts_ms
 
 import msgspec
 
@@ -98,6 +121,7 @@ class PositionBook:
                 entry_order_id=str(r.get("entry_order_id") or ""),
                 entry_context_json=str(r.get("entry_context_json") or ""),
                 exit_plan=ep,
+                partial_taken=bool(r.get("partial_taken")),
             )
             self._positions[pos.position_id] = pos
             self._entry_charges[pos.position_id] = float(r.get("entry_charges") or 0.0)
@@ -106,6 +130,9 @@ class PositionBook:
 
     def all_positions(self) -> list[Position]:
         return list(self._positions.values())
+
+    def remaining_entry_charges(self, position_id: str) -> float:
+        return self._entry_charges.get(position_id, 0.0)
 
     def has_open_for_strategy(self, strategy_id: str) -> bool:
         return any(p.strategy_id == strategy_id for p in self._positions.values())
@@ -117,6 +144,7 @@ class PositionBook:
         *,
         spec: ContractSpec | None = None,
         entry_context: dict[str, Any] | None = None,
+        idempotency_key: str = "",
     ) -> Position:
         """Open and persist a new paper position with its per-strategy ExitPlan."""
         entry_px = order.price
@@ -144,6 +172,14 @@ class PositionBook:
             maintenance_margin_pct=eff_mm_pct,
             min_margin_pct=self.default_leverage_margin_pct,
         )
+        if signal.instrument_type.upper() == "OPTIONS" and side == "SELL":
+            notional_inr = max(1e-9, entry_px * order.qty * cv * self.usd_inr_rate)
+            raw_sw = signal.meta.get("spread_width_inr")
+            try:
+                sw_inr = float(raw_sw) if raw_sw else 0.0
+            except (TypeError, ValueError):
+                sw_inr = 0.0
+            eff_im_pct = max(1.0, sw_inr / notional_inr) if sw_inr > 0.0 else 2.5
         init_risk_inr = (
             round(abs(entry_px - stop_px) * order.qty * cv * self.usd_inr_rate, 2)
             if (stop_px is not None and entry_px > 0.0 and order.qty > 0)
@@ -182,71 +218,78 @@ class PositionBook:
         self._entry_slippage_bps[pos.position_id] = order.slippage_bps
 
         ep_json = msgspec.json.encode(ep).decode("utf-8") if ep is not None else ""
-        with self.store._lock, self.store.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO orders (
-                    order_id, signal_id, instrument_key, side, qty, price,
-                    charges, status, ts_ms, ref_price, slippage_bps
+        try:
+            with self.store._lock, self.store.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_id, signal_id, instrument_key, side, qty, price,
+                        charges, status, ts_ms, ref_price, slippage_bps, idempotency_key
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        order.order_id,
+                        order.signal_id,
+                        order.instrument_key,
+                        order.side,
+                        order.qty,
+                        order.price,
+                        order.charges,
+                        order.status,
+                        order.ts_ms,
+                        order.ref_price,
+                        order.slippage_bps,
+                        idempotency_key,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    order.order_id,
-                    order.signal_id,
-                    order.instrument_key,
-                    order.side,
-                    order.qty,
-                    order.price,
-                    order.charges,
-                    order.status,
-                    order.ts_ms,
-                    order.ref_price,
-                    order.slippage_bps,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO positions (
-                    position_id, instrument_key, side, qty, entry_price, opened_ts_ms,
-                    last_price, stop_price, target_price, unrealized_pnl, strategy_id,
-                    underlying, direction, instrument_type, contract_value,
-                    high_water_price, low_water_price, trail_active, funding_accrued,
-                    initial_risk_inr, initial_margin_pct, maintenance_margin_pct,
-                    entry_order_id, entry_context_json, exit_plan_json,
-                    entry_charges, entry_slippage_bps
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    pos.position_id,
-                    pos.instrument_key,
-                    pos.side,
-                    pos.qty,
-                    pos.entry_price,
-                    pos.opened_ts_ms,
-                    pos.last_price,
-                    pos.stop_price,
-                    pos.target_price,
-                    pos.unrealized_pnl,
-                    pos.strategy_id,
-                    pos.underlying,
-                    pos.direction,
-                    pos.instrument_type,
-                    pos.contract_value,
-                    pos.high_water_price,
-                    pos.low_water_price,
-                    int(pos.trail_active),
-                    pos.funding_accrued,
-                    pos.initial_risk_inr,
-                    pos.initial_margin_pct,
-                    pos.maintenance_margin_pct,
-                    pos.entry_order_id,
-                    pos.entry_context_json,
-                    ep_json,
-                    order.charges,
-                    order.slippage_bps,
-                ),
-            )
+                conn.execute(
+                    """
+                    INSERT INTO positions (
+                        position_id, instrument_key, side, qty, entry_price, opened_ts_ms,
+                        last_price, stop_price, target_price, unrealized_pnl, strategy_id,
+                        underlying, direction, instrument_type, contract_value,
+                        high_water_price, low_water_price, trail_active, funding_accrued,
+                        initial_risk_inr, initial_margin_pct, maintenance_margin_pct,
+                        entry_order_id, entry_context_json, exit_plan_json,
+                        entry_charges, entry_slippage_bps
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pos.position_id,
+                        pos.instrument_key,
+                        pos.side,
+                        pos.qty,
+                        pos.entry_price,
+                        pos.opened_ts_ms,
+                        pos.last_price,
+                        pos.stop_price,
+                        pos.target_price,
+                        pos.unrealized_pnl,
+                        pos.strategy_id,
+                        pos.underlying,
+                        pos.direction,
+                        pos.instrument_type,
+                        pos.contract_value,
+                        pos.high_water_price,
+                        pos.low_water_price,
+                        int(pos.trail_active),
+                        pos.funding_accrued,
+                        pos.initial_risk_inr,
+                        pos.initial_margin_pct,
+                        pos.maintenance_margin_pct,
+                        pos.entry_order_id,
+                        pos.entry_context_json,
+                        ep_json,
+                        order.charges,
+                        order.slippage_bps,
+                    ),
+                )
+        except BaseException:
+            self._positions.pop(pos.position_id, None)
+            self._entry_charges.pop(pos.position_id, None)
+            self._entry_slippage_bps.pop(pos.position_id, None)
+            raise
         return pos
 
     def _compute_gross_pnl_inr(self, pos: Position, price: float) -> float:
@@ -369,6 +412,23 @@ class PositionBook:
             if not reason and pos.target_price is not None:
                 if (is_buy and ltp >= pos.target_price) or (not is_buy and ltp <= pos.target_price):
                     reason = "TARGET"
+            if (
+                not reason
+                and not pos.partial_taken
+                and pos.qty >= 2
+                and ep is not None
+                and ep.partial_tp_r is not None
+                and ep.partial_tp_r > 0.0
+                and ep.sl_pct > 0.0
+                and pos.entry_price > 0.0
+            ):
+                cur_gain_pct = (
+                    (ltp - pos.entry_price) / pos.entry_price
+                    if is_buy
+                    else (pos.entry_price - ltp) / pos.entry_price
+                )
+                if cur_gain_pct >= (float(ep.partial_tp_r) * float(ep.sl_pct)):
+                    reason = "PARTIAL_TP"
             if not reason:
                 reason = self._evaluate_time_stop(pos, now_ts_ms)
 
@@ -406,12 +466,205 @@ class PositionBook:
     @staticmethod
     def _evaluate_time_stop(pos: Position, now_ts_ms: int) -> str:
         ep = pos.exit_plan
-        if ep is None or not ep.max_hold_min:
-            return ""
+        is_opt = pos.instrument_type.upper() == "OPTIONS"
+        if ep is None or not ep.max_hold_min or ep.max_hold_min <= 0:
+            if not is_opt:
+                return ""
+            eff_max_hold = DEFAULT_OPTION_MAX_HOLD_MIN
+        else:
+            eff_max_hold = float(ep.max_hold_min)
         held_min = (now_ts_ms - pos.opened_ts_ms) / 60_000.0
-        if held_min >= ep.max_hold_min:
+        # Theta-aware option runner protection: give profitable trailing option winners +50% room
+        if is_opt and pos.trail_active and pos.unrealized_pnl > 0.0:
+            eff_max_hold *= 1.5
+        if held_min >= eff_max_hold:
             return "TIME_STOP"
         return ""
+
+    def check_option_expiries(
+        self,
+        now_ts_ms: int,
+        spot_by_underlying: dict[str, float],
+    ) -> list[tuple[Position, float, str]]:
+        """Identify expired OPTIONS positions and compute intrinsic settlement price."""
+        expired: list[tuple[Position, float, str]] = []
+        for pos in list(self._positions.values()):
+            if pos.instrument_type.upper() != "OPTIONS":
+                continue
+            parts = parse_option_contract_parts(pos.instrument_key)
+            if parts is None:
+                continue
+            opt_type, underlying, strike, exp_ts_ms = parts
+            if now_ts_ms < exp_ts_ms:
+                continue
+            spot = float(spot_by_underlying.get(underlying) or spot_by_underlying.get(pos.underlying.upper()) or 0.0)
+            if spot > 0.0:
+                intrinsic = max(0.0, spot - strike) if opt_type == "C" else max(0.0, strike - spot)
+            else:
+                intrinsic = 0.0
+            expired.append((pos, round(intrinsic, 6), "OPTION_EXPIRY"))
+        return expired
+
+    def partial_close_position(
+        self,
+        position_id: str,
+        exit_order: Order,
+        exit_reason: str = "PARTIAL_TP",
+        *,
+        exit_context: dict[str, Any] | None = None,
+    ) -> Trade | None:
+        """Scale out part of a position atomically and shift remaining runner stop to breakeven."""
+        pos = self._positions.get(position_id)
+        if pos is None or pos.partial_taken or pos.qty < 2:
+            return None
+        close_qty = max(1, min(pos.qty - 1, int(exit_order.qty)))
+        rem_qty = pos.qty - close_qty
+        frac = close_qty / float(pos.qty)
+        entry_charges = self._entry_charges.get(position_id, 0.0)
+        alloc_entry_charges = round(entry_charges * frac, 4)
+        rem_entry_charges = round(max(0.0, entry_charges - alloc_entry_charges), 4)
+        entry_slip = self._entry_slippage_bps.get(position_id, 0.0)
+
+        diff = (exit_order.price - pos.entry_price) if pos.side == "BUY" else (pos.entry_price - exit_order.price)
+        gross_pnl = round(diff * close_qty * pos.contract_value * self.usd_inr_rate, 4)
+        total_charges = round(alloc_entry_charges + exit_order.charges, 4)
+        alloc_funding = round(pos.funding_accrued * frac, 4)
+        rem_funding = round(pos.funding_accrued - alloc_funding, 4)
+        net_pnl = round(gross_pnl - total_charges + alloc_funding, 4)
+        avg_slip = round((entry_slip + exit_order.slippage_bps) / 2.0, 3)
+        alloc_risk = round(pos.initial_risk_inr * frac, 2)
+        r_mult = round(net_pnl / alloc_risk, 3) if alloc_risk > 0.0 else 0.0
+
+        is_buy = pos.side == "BUY"
+        fee_buf = 0.05 if pos.instrument_type.upper() == "OPTIONS" else 0.0015
+        new_stop = (
+            round(pos.entry_price * (1.0 + fee_buf), 6)
+            if is_buy
+            else round(pos.entry_price * (1.0 - fee_buf), 6)
+        )
+        if pos.stop_price is not None:
+            new_stop = max(pos.stop_price, new_stop) if is_buy else min(pos.stop_price, new_stop)
+
+        ex_ctx = {
+            **(exit_context or {}),
+            "partial_close": True,
+            "closed_qty": close_qty,
+            "remaining_qty": rem_qty,
+            "runner_stop": new_stop,
+        }
+        trade = Trade(
+            trade_id=f"trd_{uuid.uuid4().hex[:12]}",
+            instrument_key=pos.instrument_key,
+            side=pos.side,
+            qty=close_qty,
+            entry_price=pos.entry_price,
+            exit_price=exit_order.price,
+            gross_pnl=gross_pnl,
+            charges=total_charges,
+            net_pnl=net_pnl,
+            exit_reason=exit_reason,
+            opened_ts_ms=pos.opened_ts_ms,
+            closed_ts_ms=exit_order.ts_ms,
+            strategy_id=pos.strategy_id,
+            underlying=pos.underlying,
+            instrument_type=pos.instrument_type,
+            slippage_bps=avg_slip,
+            funding_paid=round(-alloc_funding, 4),
+            mfe_pct=0.0,
+            mae_pct=0.0,
+            r_multiple=r_mult,
+            trail_activated=pos.trail_active,
+            position_id=f"{pos.position_id}:partial",
+            entry_order_id=pos.entry_order_id,
+            exit_order_id=exit_order.order_id,
+            entry_context_json=pos.entry_context_json,
+            exit_context_json=json.dumps(ex_ctx, separators=(",", ":")),
+        )
+        rem_pnl = round(pos.unrealized_pnl * rem_qty / pos.qty, 4)
+        new_rem_risk = round(max(0.0, pos.initial_risk_inr - alloc_risk), 2)
+        with self.store._lock, self.store.connect() as conn:
+            updated = conn.execute(
+                """
+                UPDATE positions
+                SET qty = ?, unrealized_pnl = ?, stop_price = ?, funding_accrued = ?, initial_risk_inr = ?,
+                    entry_charges = ?, partial_taken = 1
+                WHERE position_id = ? AND partial_taken = 0
+                """,
+                (rem_qty, rem_pnl, new_stop, rem_funding, new_rem_risk, rem_entry_charges, position_id),
+            ).rowcount
+            if updated == 0:
+                return None
+            conn.execute(
+                """
+                INSERT INTO orders (
+                    order_id, signal_id, instrument_key, side, qty, price,
+                    charges, status, ts_ms, ref_price, slippage_bps, idempotency_key
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    exit_order.order_id,
+                    exit_order.signal_id,
+                    exit_order.instrument_key,
+                    exit_order.side,
+                    close_qty,
+                    exit_order.price,
+                    exit_order.charges,
+                    exit_order.status,
+                    exit_order.ts_ms,
+                    exit_order.ref_price,
+                    exit_order.slippage_bps,
+                    f"partial:{position_id}",
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO trades (
+                    trade_id, instrument_key, side, qty, entry_price, exit_price,
+                    gross_pnl, charges, net_pnl, exit_reason, opened_ts_ms, closed_ts_ms,
+                    strategy_id, underlying, instrument_type, slippage_bps, funding_paid,
+                    mfe_pct, mae_pct, r_multiple, trail_activated,
+                    position_id, entry_order_id, exit_order_id,
+                    entry_context_json, exit_context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade.trade_id,
+                    trade.instrument_key,
+                    trade.side,
+                    trade.qty,
+                    trade.entry_price,
+                    trade.exit_price,
+                    trade.gross_pnl,
+                    trade.charges,
+                    trade.net_pnl,
+                    trade.exit_reason,
+                    trade.opened_ts_ms,
+                    trade.closed_ts_ms,
+                    trade.strategy_id,
+                    trade.underlying,
+                    trade.instrument_type,
+                    trade.slippage_bps,
+                    trade.funding_paid,
+                    trade.mfe_pct,
+                    trade.mae_pct,
+                    trade.r_multiple,
+                    int(trade.trail_activated),
+                    trade.position_id,
+                    trade.entry_order_id,
+                    trade.exit_order_id,
+                    trade.entry_context_json,
+                    trade.exit_context_json,
+                ),
+            )
+        pos.qty = rem_qty
+        pos.unrealized_pnl = rem_pnl
+        pos.stop_price = new_stop
+        pos.funding_accrued = rem_funding
+        pos.initial_risk_inr = new_rem_risk
+        pos.partial_taken = True
+        self._entry_charges[position_id] = rem_entry_charges
+        return trade
 
     def check_time_stops(self, now_ts_ms: int) -> list[tuple[Position, str]]:
         """Evaluate TIME_STOP across all open positions even when ticks pause."""
@@ -517,9 +770,9 @@ class PositionBook:
                 """
                 INSERT INTO orders (
                     order_id, signal_id, instrument_key, side, qty, price,
-                    charges, status, ts_ms, ref_price, slippage_bps
+                    charges, status, ts_ms, ref_price, slippage_bps, idempotency_key
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     exit_order.order_id,
@@ -533,6 +786,7 @@ class PositionBook:
                     exit_order.ts_ms,
                     exit_order.ref_price,
                     exit_order.slippage_bps,
+                    f"exit:{position_id}",
                 ),
             )
             conn.execute(
@@ -583,6 +837,41 @@ class PositionBook:
         if pos.underlying.upper().strip() in {"BTC", "ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"}:
             self._annual_vda_turnover_inr += exit_notional_inr
         return trade
+
+    def update_position_stops(
+        self,
+        position_id: str,
+        *,
+        stop_price: float | None = None,
+        target_price: float | None = None,
+        trail_active: bool | None = None,
+    ) -> bool:
+        """Persist monotonic stop/target/trail updates from staged trade management."""
+        pos = self._positions.get(position_id)
+        if pos is None:
+            return False
+        changed = False
+        tighter = not pos.stop_price or (
+            stop_price is not None and (
+                stop_price > pos.stop_price if pos.side.upper() == "BUY" else stop_price < pos.stop_price
+            )
+        )
+        if tighter and stop_price is not None and stop_price > 0.0:
+            pos.stop_price = round(float(stop_price), 6)
+            changed = True
+        if target_price is not None and target_price > 0.0 and target_price != pos.target_price:
+            pos.target_price = round(float(target_price), 6)
+            changed = True
+        if trail_active and not pos.trail_active:
+            pos.trail_active = bool(trail_active)
+            changed = True
+        if not changed:
+            return False
+        self.store.execute(
+            "UPDATE positions SET stop_price = ?, target_price = ?, trail_active = ? WHERE position_id = ?",
+            (pos.stop_price, pos.target_price, int(pos.trail_active), position_id),
+        )
+        return True
 
     def to_dicts(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -642,6 +931,9 @@ class PositionBook:
                     "initial_margin_pct": eff_im,
                     "maintenance_margin_pct": eff_mm,
                     "leverage_x": lev_x,
+                    "entry_charges": self._entry_charges.get(p.position_id, 0.0),
+                    "entry_slippage_bps": self._entry_slippage_bps.get(p.position_id, 0.0),
+                    "partial_taken": p.partial_taken,
                     "unrealized_pnl": round(p.unrealized_pnl, 2),
                     "funding_accrued": round(p.funding_accrued, 2),
                     "strategy_id": p.strategy_id,
@@ -661,3 +953,69 @@ class PositionBook:
                 }
             )
         return out
+
+
+def apply_regime_profit_floor(
+    *,
+    side: str,
+    entry_price: float,
+    current_price: float,
+    stop_price: float,
+    initial_stop_price: float,
+    peak_price: float,
+    regime_name: str = "NORMAL",
+    adx: float = 20.0,
+    efficiency_ratio: float = 0.34,
+    tick_size: float = 0.1,
+    bid: float = 0.0,
+    ask: float = 0.0,
+    taker_fee_rate: float = 0.0005,
+    typical_spread_bps: float = 6.0,
+) -> float | None:
+    """Compute a monotonic regime-aware profit-lock stop after +1R peak.
+
+    Retains 40% of peak favorable move in strong trending expansion (ADX>=28, ER>=0.45),
+    55% in chop/mean-reverting regimes, and 50% normally. Never loosens an existing stop
+    and always preserves spread/tick cushion below live price.
+    """
+    if entry_price <= 0.0 or current_price <= 0.0:
+        return None
+    is_buy = side.upper() == "BUY"
+    tick = max(float(tick_size), 1e-8)
+    raw_init_sl = initial_stop_price if initial_stop_price > 0.0 else stop_price
+    init_risk = abs(entry_price - raw_init_sl)
+    if init_risk <= tick:
+        return None
+
+    eff_peak = (
+        max(peak_price, current_price, entry_price)
+        if is_buy
+        else min(peak_price if peak_price > 0.0 else entry_price, current_price, entry_price)
+    )
+    peak_move = (eff_peak - entry_price) if is_buy else (entry_price - eff_peak)
+    if peak_move < init_risk:
+        return None
+
+    reg = (regime_name or "NORMAL").upper()
+    if reg == "TRENDING_EXPANSION" and adx >= 28.0 and efficiency_ratio >= 0.45:
+        retain = 0.40
+    elif reg == "CHOP_MEAN_REVERTING":
+        retain = 0.55
+    else:
+        retain = 0.50
+
+    fav_move = (current_price - entry_price) if is_buy else (entry_price - current_price)
+    spread = max(0.0, ask - bid) if (bid > 0.0 and ask > 0.0) else 0.0
+    cushion = max(2.0 * tick, init_risk * 0.15, 2.0 * spread)
+    fee_buf = entry_price * (taker_fee_rate * 2.0 * 1.18 + max(2.0, typical_spread_bps) / 10_000.0 * 1.25)
+
+    desired_off = min(fav_move - cushion, max(peak_move * retain, fee_buf))
+    if desired_off < fee_buf:
+        return None
+    candidate = (entry_price + desired_off) if is_buy else (entry_price - desired_off)
+    candidate = round(round(candidate / tick) * tick, 8)
+    if is_buy:
+        safe = min(candidate, round(round((current_price - 2.0 * tick) / tick) * tick, 8))
+        return safe if safe > (stop_price + tick * 0.5) else None
+    safe = max(candidate, round(round((current_price + 2.0 * tick) / tick) * tick, 8))
+    return safe if (stop_price <= 0.0 or safe < (stop_price - tick * 0.5)) else None

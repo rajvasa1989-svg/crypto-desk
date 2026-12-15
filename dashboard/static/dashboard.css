@@ -2523,3 +2523,27 @@ body.compact-mode .lane-pnl { font-size: 18px; }
 .telemetry-body > .card {
   margin-bottom: 0;
 }
+
+.position-detail {
+  margin: 8px 0 4px;
+  padding: 9px 11px;
+  border: 1px solid rgba(127, 158, 187, 0.22);
+  border-radius: 8px;
+  background: rgba(94, 129, 161, 0.06);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.position-detail > div { display: flex; gap: 8px; justify-content: space-between; line-height: 1.65; }
+.position-detail strong { font-weight: 550; }
+.position-detail span, .position-detail small { color: var(--text-muted); }
+.position-detail small { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+
+#tab-analytics .research-note {
+  font-size: 13px;
+  line-height: 1.65;
+  margin: 8px 0 14px;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+#tab-analytics #regimeRows { font-variant-numeric: tabular-nums; }
+#tab-analytics details > summary { cursor: pointer; }

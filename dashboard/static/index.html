@@ -73,7 +73,7 @@
               <div id="kpiCapitalSub" class="hero-sub">Usable (95%): ₹47,500 · Settled vs ₹50,000: 0.0%</div>
             </div>
             <div class="hero-pnl-col">
-              <div class="hero-lbl">Today (UTC) Net P&amp;L</div>
+              <div class="hero-lbl">Today (UTC) · Settled + open</div>
               <div id="kpiTodayPnl" class="hero-pnl-val muted">₹0</div>
               <div id="kpiTodaySub" class="hero-sub">0 closed · 0W / 0L</div>
             </div>
@@ -169,7 +169,7 @@
             <button id="btnLtypeFut" class="seg-btn" data-ltype="FUTURES" type="button">Futures (8)</button>
             <button id="btnLtypeOpt" class="seg-btn" data-ltype="OPTIONS" type="button">Options (3)</button>
           </div>
-          <span class="pill pill-muted">Click any strategy pill to toggle live · 00:00 UTC Rollover</span>
+          <span class="pill pill-muted">Click a strategy to toggle paper entries · 00:00 UTC Rollover</span>
         </div>
       </div>
 
@@ -440,6 +440,31 @@
 
     <!-- TAB 4: ANALYTICS -->
     <section id="tab-analytics" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h3>Rejected signals · 24 hours</h3>
+          <span id="researchStatus" class="pill pill-muted">Awaiting research report</span>
+        </div>
+        <div id="researchSummary" class="research-note"></div>
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>Blocking rule</th><th>Profitable / closed</th><th>Simulated net</th>
+          <th>Avg. margin</th><th>Avg. favorable / adverse</th><th>Exits</th></tr></thead>
+          <tbody id="rejectedRows"></tbody>
+        </table></div>
+        <p class="research-note">Independent simulations may overlap. Results include modeled costs and stay separate from paper P&amp;L.</p>
+        <div class="settings-grid-2">
+          <div><h4>Options decisions · 24h</h4><div id="optionAudit" class="research-note"></div></div>
+          <div><h4>Paper exits · 24h</h4><div id="exitAudit" class="research-note"></div></div>
+        </div>
+        <details><summary>Strategy reviews and paper results by 1h trend · 90 days</summary>
+          <p id="strategyReview" class="research-note"></p>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Paper strategy</th><th>Entry trend</th><th>Completed</th>
+            <th>Net</th><th>Futures size factor</th></tr></thead>
+            <tbody id="regimeRows"></tbody>
+          </table></div>
+        </details>
+      </div>
       <div class="card">
         <div class="card-head">
           <div class="card-head-left">

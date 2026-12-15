@@ -10,6 +10,7 @@ import math
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from core.models import BookSnapshot, Candle, Tick
 from feed.bar_builder import BarBuilder
@@ -51,18 +52,36 @@ class FeatureBridge:
         # Keyed by (symbol_upper, timeframe_sec) -> deque of strictly closed Candle bars
         self._closed_bars: dict[tuple[str, int], deque[Candle]] = {}
         self._micro: dict[str, L2MicroState] = {}
+        self._basis_hist_1h: dict[str, deque[float]] = {}
+        self._oi_hist_1h: dict[str, deque[float]] = {}
         self._key_to_symbol: dict[str, str] = {}
 
     @property
     def timeframes_sec(self) -> tuple[int, ...]:
         return self._timeframes
 
+    @staticmethod
+    def _is_option_instrument(instrument_key: str) -> bool:
+        sym = str(instrument_key or "").split(":", 1)[-1].upper().strip()
+        return sym.startswith("C-") or sym.startswith("P-")
+
     def register_symbol(self, instrument_key: str, symbol: str) -> None:
-        """Map an exchange instrument_key (e.g. DELTA_INDIA:OILUSD) to its canonical symbol (e.g. CRUDE)."""
-        if instrument_key and symbol:
+        """Map an exchange instrument_key (e.g. DELTA_INDIA:OILUSD) to its canonical symbol (e.g. CRUDE).
+
+        Option contracts (C-... / P-...) are isolated under their own instrument_key namespace so
+        option ticks/books/bars never overwrite the underlying perpetual's microstructure or bar buffers.
+        """
+        if not instrument_key:
+            return
+        if self._is_option_instrument(instrument_key):
+            self._key_to_symbol[instrument_key] = instrument_key.upper().strip()
+            return
+        if symbol:
             self._key_to_symbol[instrument_key] = symbol.upper().strip()
 
     def resolve_symbol(self, instrument_key: str, fallback: str = "") -> str:
+        if self._is_option_instrument(instrument_key):
+            return instrument_key.upper().strip()
         if instrument_key in self._key_to_symbol:
             return self._key_to_symbol[instrument_key]
         if fallback:
@@ -77,7 +96,7 @@ class FeatureBridge:
     def ingest_tick(self, tick: Tick, *, symbol: str = "") -> list[Candle]:
         """Update microstructure state and advance shared bar buckets, returning newly closed bars."""
         sym = self.resolve_symbol(tick.instrument_key, symbol)
-        if symbol:
+        if symbol and not self._is_option_instrument(tick.instrument_key):
             self._key_to_symbol[tick.instrument_key] = sym
         st = self._micro.setdefault(sym, L2MicroState())
         if tick.ts_ms < st.tick_ts_ms:
@@ -129,7 +148,7 @@ class FeatureBridge:
                 st.obi_top5 = (bid5 - ask5) / float(tot5)
         return st
 
-    def ingest_candle(self, candle: Candle, *, symbol: str = "") -> None:
+    def ingest_candle(self, candle: Candle, *, symbol: str = "", historical: bool = False) -> None:
         """Append a strictly closed historical or live candle without duplicating timestamps."""
         sym = self.resolve_symbol(candle.instrument_key, symbol)
         if symbol:
@@ -139,6 +158,13 @@ class FeatureBridge:
         if buf and candle.ts_ms <= buf[-1].ts_ms:
             return
         buf.append(candle)
+        if int(candle.timeframe_sec) == 3600:
+            st = None if historical else self._micro.get(sym)
+            if st is not None:
+                self._basis_hist_1h.setdefault(sym, deque(maxlen=120)).append(float(st.basis_bps))
+            cur_oi = float(candle.oi) if candle.oi > 0 else (float(st.oi) if st is not None else 0.0)
+            if cur_oi > 0.0:
+                self._oi_hist_1h.setdefault(sym, deque(maxlen=120)).append(cur_oi)
 
     def micro_state(self, symbol: str) -> L2MicroState:
         return self._micro.get(symbol.upper().strip(), L2MicroState())
@@ -217,6 +243,7 @@ class FeatureBridge:
         as_of_ts_ms: int,
         spread_bps: float | None = None,
         top_book_qty: int | None = None,
+        flow_snapshot: Any | None = None,
     ) -> dict[str, float]:
         """Build a strictly causal feature dictionary from closed bars (< as_of_ts_ms) + live L2 state."""
         sym = symbol.upper().strip()
@@ -260,10 +287,32 @@ class FeatureBridge:
         eff_depth = int(top_book_qty) if top_book_qty is not None else int(st.top_book_qty)
         side_sign = 1.0 if side.upper() == "BUY" else -1.0
 
+        # Rolling 72h basis z-score, 4h OI change, and BTC-relative 1h return
+        basis_z_72h = 0.0
+        b_hist = self._basis_hist_1h.get(sym)
+        if b_hist and len(b_hist) >= 12:
+            b_win = list(b_hist)[-72:]
+            b_mean = sum(b_win) / float(len(b_win))
+            b_std = math.sqrt(sum((x - b_mean) ** 2 for x in b_win) / float(len(b_win)))
+            if b_std > 1e-6:
+                basis_z_72h = (float(st.basis_bps) - b_mean) / b_std
+
+        oi_chg_4h = 0.0
+        o_hist = self._oi_hist_1h.get(sym)
+        if o_hist and len(o_hist) >= 5 and o_hist[-5] > 0.0:
+            oi_chg_4h = (o_hist[-1] - o_hist[-5]) / o_hist[-5]
+
+        btc_rel_ret_1h = 0.0
+        if sym != "BTC":
+            btc_bars = self.closed_bars("BTC", 3600, as_of_ts_ms=as_of_ts_ms, limit=3)
+            if len(btc_bars) >= 2 and btc_bars[-2].close > 0.0:
+                btc_ret = (btc_bars[-1].close - btc_bars[-2].close) / btc_bars[-2].close
+                btc_rel_ret_1h = ret_1h - btc_ret
+
         dt = datetime.fromtimestamp(max(0, as_of_ts_ms) / 1000.0, tz=UTC)
         hour_rad = (2.0 * math.pi * (dt.hour + dt.minute / 60.0)) / 24.0
 
-        return {
+        feats = {
             "side_sign": side_sign,
             "ret_1h": float(ret_1h),
             "ret_4h": float(ret_4h),
@@ -281,7 +330,23 @@ class FeatureBridge:
             "obi_aligned": float(st.obi_top5 * side_sign),
             "funding_rate_bps": float(st.funding_rate * 10_000.0 * side_sign),
             "basis_bps": float(st.basis_bps * side_sign),
+            "basis_z_72h": float(basis_z_72h * side_sign),
+            "oi_chg_4h": float(oi_chg_4h),
+            "btc_rel_ret_1h": float(btc_rel_ret_1h * side_sign),
             "hour_sin": math.sin(hour_rad),
             "hour_cos": math.cos(hour_rad),
+            "dow": float(dt.weekday()) / 6.0,
+            "is_saturday": 1.0 if dt.weekday() == 5 else 0.0,
             "is_weekend": 1.0 if dt.weekday() >= 5 else 0.0,
         }
+        if flow_snapshot is not None:
+            f_vr = float(getattr(flow_snapshot, "ratio", getattr(flow_snapshot, "volume_ratio", 0.0)) or 0.0)
+            f_oi = float(getattr(flow_snapshot, "oi_change", getattr(flow_snapshot, "oi_pct", 0.0)) or 0.0)
+            f_px = float(getattr(flow_snapshot, "move", getattr(flow_snapshot, "price_pct", 0.0)) or 0.0)
+            f_imb = float(getattr(flow_snapshot, "imbalance", 0.0) or 0.0)
+            feats["flow_ready"] = 1.0 if getattr(flow_snapshot, "ready", False) else 0.0
+            feats["flow_vol_ratio"] = f_vr if math.isfinite(f_vr) else 0.0
+            feats["flow_oi_pct"] = f_oi if math.isfinite(f_oi) else 0.0
+            feats["flow_price_pct"] = (f_px * side_sign) if math.isfinite(f_px) else 0.0
+            feats["flow_imbalance_aligned"] = (f_imb * side_sign) if math.isfinite(f_imb) else 0.0
+        return feats

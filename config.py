@@ -33,7 +33,8 @@ DEFAULT_MAX_CAPITAL_UTIL_PCT: float = 0.95
 DEFAULT_DAILY_LOSS_LIMIT_PCT: float = 0.10
 DEFAULT_OPEN_RISK_PCT_OF_DAILY_SL: float = 0.80
 DEFAULT_FUTURES_RISK_PCT: float = 0.020
-DEFAULT_OPTIONS_RISK_PCT: float = 0.015
+DEFAULT_OPTIONS_RISK_PCT: float = 0.0075
+DEFAULT_MAX_FUTURES_NOTIONAL_MULT: float = 1.5
 DEFAULT_FUTURES_MIN_MARGIN_PCT: float = 0.05
 DEFAULT_MAINTENANCE_MARGIN_PCT: float = 0.005
 DEFAULT_USD_INR_RATE: float = 85.0
@@ -60,7 +61,15 @@ class Settings:
     open_risk_pct_of_daily_sl: float = DEFAULT_OPEN_RISK_PCT_OF_DAILY_SL
     futures_risk_pct: float = DEFAULT_FUTURES_RISK_PCT
     options_risk_pct: float = DEFAULT_OPTIONS_RISK_PCT
+    max_futures_notional_mult: float = DEFAULT_MAX_FUTURES_NOTIONAL_MULT
     futures_min_margin_pct: float = DEFAULT_FUTURES_MIN_MARGIN_PCT
+    paper_allocation_trial: bool = False
+    paper_lenient_mode: bool = False
+    max_strategy_loss_streak: int = 2
+    ml_veto_enabled: bool = True
+    shadow_capital_pool: float = DEFAULT_CAPITAL_POOL
+    use_thesis_arbitrator: bool = False
+    use_staged_trade_manager: bool = False
 
 
 def _env_float(name: str, default: float) -> float:
@@ -69,6 +78,23 @@ def _env_float(name: str, default: float) -> float:
         return default
     try:
         return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
     except ValueError:
         return default
 
@@ -112,7 +138,17 @@ def load_settings(env_path: Path | None = None) -> Settings:
         ),
         futures_risk_pct=_env_float("FUTURES_RISK_PCT", DEFAULT_FUTURES_RISK_PCT),
         options_risk_pct=_env_float("OPTIONS_RISK_PCT", DEFAULT_OPTIONS_RISK_PCT),
+        max_futures_notional_mult=_env_float(
+            "MAX_FUTURES_NOTIONAL_MULT", DEFAULT_MAX_FUTURES_NOTIONAL_MULT
+        ),
         futures_min_margin_pct=_env_float(
             "FUTURES_MIN_MARGIN_PCT", DEFAULT_FUTURES_MIN_MARGIN_PCT
         ),
+        paper_allocation_trial=_env_bool("PAPER_ALLOCATION_TRIAL", False),
+        paper_lenient_mode=_env_bool("PAPER_LENIENT_MODE", False),
+        max_strategy_loss_streak=_env_int("MAX_STRATEGY_LOSS_STREAK", 2),
+        ml_veto_enabled=_env_bool("ML_VETO_ENABLED", True),
+        shadow_capital_pool=_env_float("SHADOW_CAPITAL_POOL", DEFAULT_CAPITAL_POOL),
+        use_thesis_arbitrator=_env_bool("USE_THESIS_ARBITRATOR", False),
+        use_staged_trade_manager=_env_bool("USE_STAGED_TRADE_MANAGER", False),
     )

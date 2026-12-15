@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
@@ -10,6 +11,7 @@ import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 import numpy as np
 from numba import njit
@@ -121,6 +123,24 @@ class _JsonLogFormatter(logging.Formatter):
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)
+
+
+def acquire_exclusive_lock(lock_path: Path, *, record_pid: bool = False) -> IO[str]:
+    """Acquire a non-blocking exclusive fcntl lock on `lock_path` and optionally record PID."""
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise RuntimeError(f"Another instance already holds {path}") from exc
+    if record_pid:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{os.getpid()}\n")
+        handle.flush()
+    return handle
 
 
 def setup_logger(name: str, level: str | None = None) -> logging.Logger:

@@ -1,0 +1,36 @@
+strategy_id = "btc_fut_monday_lowvol_trap_4h"
+underlying = "BTC"
+instrument_type = "FUTURES"
+entry_class = "StrategyImpl"
+enabled = true
+lifecycle_state = "PAPER"
+strike_spec = "PERP"
+timeframes_sec = [14400]
+needs_book = true
+risk_group = "CRYPTO_BETA"
+
+[params]
+timeframe_sec = 14400
+vol_lookback = 72
+max_vol_percentile = 0.25
+min_pump_ret = 0.010
+cooldown_bars = 4
+session_start_utc = 0
+session_end_utc = 24
+allow_weekends = 1
+allowed_directions = "SHORT"
+order_type = "MAKER"
+size_mult = 1.0
+btc_gate = "NONE"
+
+[exit_plan]
+sl_pct = 0.022
+target_pct = 0.055
+trail_activate_pct = 0.020
+trail_step_pct = 0.010
+max_hold_min = 1440
+max_spread_bps = 15.0
+auto_be_r = 1.10
+min_top_book_qty = 100
+partial_tp_r = 1.5
+partial_tp_frac = 0.5

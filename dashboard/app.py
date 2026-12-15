@@ -46,7 +46,14 @@ from config import (
     UNDERLYING_GROUP,
 )
 from core.clock import FUNDING_HOURS_UTC, from_epoch_ms, now_ist, now_ms, now_utc, utc_day_iso
-from core.quant_digest import generate_24h_digest, latest_digest_meta, list_digests, load_digest
+from core.quant_decisions import build_quant_decision_report, position_outcomes
+from core.quant_digest import (
+    build_segment_scorecard,
+    generate_24h_digest,
+    latest_digest_meta,
+    list_digests,
+    load_digest,
+)
 from core.store import DeskStore
 from core.utils import atomic_write_text, compute_isolated_margin_pct
 from strategy.manifest import load_manifest_toml
@@ -200,25 +207,28 @@ def _enrich_position_metrics(pos: dict[str, Any], *, usd_inr_rate: float = DEFAU
         fav = (hw - entry) if is_buy else (entry - hw)
         mfe_pct = round(max(0.0, (fav / entry) * 100.0), 2)
 
-    notional_inr = round(entry * qty * cv * fx, 2) if (entry > 0.0 and qty > 0) else 0.0
+    exposure = entry * qty * cv * fx
+    notional_inr = round(exposure, 2)
     if itype == "OPTIONS":
-        leverage_x = 1.0
-    elif pos.get("leverage_x") is not None and float(pos["leverage_x"]) > 0.0:
-        leverage_x = round(float(pos["leverage_x"]), 2)
+        eff_im = 1.0 if is_buy else 2.5
     else:
-        eff_im = float(pos.get("initial_margin_pct") or 0.0)
-        if eff_im <= 0.0:
-            eff_sl = float(out.get("sl_pct") or 0.0)
-            if eff_sl <= 0.0 and entry > 0.0 and stop is not None:
-                eff_sl = abs(entry - float(stop)) / entry
-            eff_im = compute_isolated_margin_pct(
-                instrument_type=itype,
-                sl_pct=eff_sl,
-                maintenance_margin_pct=float(pos.get("maintenance_margin_pct") or 0.0),
-                min_margin_pct=DEFAULT_FUTURES_MIN_MARGIN_PCT,
-            )
-        leverage_x = round(1.0 / max(eff_im, 0.01), 2)
-    margin_used_inr = round(notional_inr / max(leverage_x, 1.0), 2) if notional_inr > 0.0 else 0.0
+        eff_im = compute_isolated_margin_pct(
+            instrument_type=itype,
+            sl_pct=float(out.get("sl_pct") or 0.0),
+            initial_margin_pct=float(pos.get("initial_margin_pct") or 0.0),
+            maintenance_margin_pct=float(pos.get("maintenance_margin_pct") or 0.0),
+            min_margin_pct=float(pos.get("initial_margin_pct") or DEFAULT_FUTURES_MIN_MARGIN_PCT),
+        )
+    # Round only for display. Dividing by rounded leverage changes collateral.
+    leverage_x = round(1.0 / eff_im, 2)
+    margin_used_inr = round(exposure * eff_im, 2)
+    out["pnl_before_exit_inr"] = round(
+        float(pos.get("unrealized_pnl") or 0) + float(pos.get("funding_accrued") or 0)
+        - float(pos.get("entry_charges") or 0), 2
+    )
+    out["stop_risk_inr"] = round(
+        max(0.0, (entry - cur_stop if is_buy else cur_stop - entry)) * qty * cv * fx, 2
+    ) if cur_stop > 0 else None
 
     t_act = float(out.get("trail_activate_pct") or 0.0)
     t_step = float(out.get("trail_step_pct") or 0.0)
@@ -304,7 +314,7 @@ def _compute_session_regime(manifests: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         s_hr = int(pr.get("session_start_utc", 0))
         e_hr = int(pr.get("session_end_utc", 24))
-        if s_hr <= hr < e_hr:
+        if (s_hr <= hr < e_hr) if s_hr < e_hr else (hr >= s_hr or hr < e_hr):
             awake += 1
             if is_paper:
                 paper_awake += 1
@@ -728,7 +738,13 @@ def create_app(
             for k, v in sorted(today_blocks.items(), key=lambda kv: kv[1], reverse=True)[:8]
         ]
 
+        marks = store.query(
+            "SELECT COUNT(*) AS blocked, COUNT(move_bps) AS observed, "
+            "COUNT(CASE WHEN move_bps > 0 THEN 1 END) AS favorable "
+            "FROM blocked_marks WHERE blocked_ms >= ?", (now - 86_400_000,)
+        )[0]
         result = {
+            "blocked_marks_24h": marks,
             "range": rk,
             "total_signals": total_sig,
             "passed": total_pass,
@@ -934,7 +950,10 @@ def create_app(
         und_peak: dict[str, float] = {u: 0.0 for u in SUPPORTED_UNDERLYINGS}
         und_exits: dict[str, dict[str, float]] = {u: {} for u in SUPPORTED_UNDERLYINGS}
 
+        outcomes = position_outcomes(trades)
         for tr in reversed(trades):
+            outcome = outcomes.get(tr["trade_id"])
+            tr["position_net_inr"] = outcome
             net = float(tr["net_pnl"])
             gross = float(tr["gross_pnl"])
             chg = float(tr["charges"])
@@ -961,17 +980,15 @@ def create_app(
                 if day_running > day_peak:
                     day_peak = day_running
                 day_max_dd = min(day_max_dd, day_running - day_peak)
-                if net > 0.0:
-                    day_wins += 1
-                else:
-                    day_losses += 1
+                if outcome is not None:
+                    day_wins += int(outcome > 0)
+                    day_losses += int(outcome <= 0)
                 if itype in day_by_type:
                     dt_rec = day_by_type[itype]
-                    dt_rec["trades"] += 1
-                    if net > 0.0:
-                        dt_rec["wins"] += 1
-                    else:
-                        dt_rec["losses"] += 1
+                    if outcome is not None:
+                        dt_rec["trades"] += 1
+                        dt_rec["wins"] += int(outcome > 0)
+                        dt_rec["losses"] += int(outcome <= 0)
                     dt_rec["realized_pnl"] = round(dt_rec["realized_pnl"] + net, 2)
                 intraday_curve.append({"ts_ms": closed_ms, "net": round(day_running, 2)})
 
@@ -1315,6 +1332,14 @@ def create_app(
             live_strat_map, by_strategy, gate_strat_map, shadow_perf_map, shadow_open_map
         )
 
+        for item in manifests:
+            if item.get("lifecycle_state") == "PAPER" and "telemetry" in item:
+                held = [p for p in positions if p.get("strategy_id") == item["strategy_id"]]
+                item["telemetry"].update(
+                    open_positions=len(held),
+                    unrealized_pnl=round(sum(float(p.get("unrealized_pnl") or 0) for p in held), 2),
+                )
+
         # Challenger vs. Parent Head-to-Head cards
         final_strat_list = _finalize_slice_metrics(
             sorted(by_strategy.values(), key=lambda x: x["net_pnl"], reverse=True),
@@ -1379,6 +1404,7 @@ def create_app(
             "funding_telemetry": funding_telemetry,
             "options_telemetry": options_telemetry,
             "feed": live.get("feed") or {"connected": False, "last_msg_ts_ms": 0, "reconnect_count": 0},
+            "paper_research": live.get("research") or {},
             "market": market_map,
             "regime_1h": live.get("regime_1h") or {},
             "scanner": live.get("scanner") or [],
@@ -1440,6 +1466,13 @@ def create_app(
                 "instrument_diagnostics": instrument_diagnostics,
             },
             "mirror": mirror,
+            "ml_calibration": live.get("ml_calibration") or {},
+            "paper_brain": live.get("paper_brain") or {},
+            "market_flow": live.get("market_flow") or {},
+            "desk_backup": live.get("desk_backup") or {},
+            "shadow_condors": live.get("shadow_condors") or {},
+            "thesis_arbitrator_enabled": bool(live.get("thesis_arbitrator_enabled")),
+            "staged_trade_manager_enabled": bool(live.get("staged_trade_manager_enabled")),
             "research": {
                 "tuning_runs": tuning_runs,
                 "graveyard": graveyard,
@@ -1539,9 +1572,62 @@ def create_app(
     async def api_state() -> JSONResponse:
         return JSONResponse(_build_snapshot())
 
+    @app.get("/api/quant-decisions")
+    async def api_quant_decisions() -> JSONResponse:
+        paper_trades = store.query("SELECT * FROM trades ORDER BY closed_ts_ms DESC LIMIT 2000")
+        paper_positions = store.query("SELECT * FROM positions")
+        _sp, _so, shadow_trades = _query_shadow_perf()
+        shadow_positions = (
+            shadow_store_ref[0].query("SELECT * FROM positions")
+            if shadow_store_ref[0] is not None
+            else []
+        )
+        live = state_provider() if state_provider is not None else {}
+        rolling_cap = float((live.get("risk") or {}).get("rolling_capital") or DEFAULT_CAPITAL_POOL)
+        manifests = _collect_manifests()
+        report = build_quant_decision_report(
+            manifests=manifests,
+            paper_trades=paper_trades,
+            shadow_trades=shadow_trades,
+            paper_positions=paper_positions,
+            shadow_positions=shadow_positions,
+            rolling_capital_inr=rolling_cap,
+        )
+        return JSONResponse(report)
+
+    @app.get("/api/paper-brain")
+    async def api_paper_brain() -> JSONResponse:
+        if command_handler is not None:
+            res = command_handler("paper_brain_status", {})
+            if isinstance(res, dict) and res.get("status") != "unknown":
+                return JSONResponse(res)
+        live = state_provider() if state_provider is not None else {}
+        return JSONResponse(live.get("paper_brain") or {"status": "unavailable"})
+
+    @app.post("/api/paper-brain/toggle")
+    async def api_paper_brain_toggle(request: Request) -> JSONResponse:
+        _require_csrf(request)
+        body = await _read_json_dict(request, allow_empty=True)
+        if command_handler is not None:
+            return JSONResponse(command_handler("paper_brain_toggle", body))
+        return JSONResponse({"status": "ok", "adjustments_paused": bool(body.get("paused", True))})
+
+    @app.get("/api/shadow-condors")
+    async def api_shadow_condors() -> JSONResponse:
+        if command_handler is not None:
+            res = command_handler("shadow_condors_status", {})
+            if isinstance(res, dict) and res.get("status") != "unknown_command":
+                return JSONResponse(res)
+        live = state_provider() if state_provider is not None else {}
+        return JSONResponse(live.get("shadow_condors") or {"status": "unavailable"})
+
     @app.get("/api/gate-funnel")
     async def api_gate_funnel(range: str = "ALL") -> JSONResponse:
         return JSONResponse(_build_gate_funnel(range))
+
+    @app.get("/api/scorecard")
+    async def api_scorecard() -> JSONResponse:
+        return JSONResponse(build_segment_scorecard(store))
 
     @app.get("/api/digest/latest")
     async def api_digest_latest() -> JSONResponse:
@@ -1561,8 +1647,11 @@ def create_app(
         _require_csrf(request)
         cur_mtimes = _scan_code_mtimes(ROOT_DIR)
         code_changed = any(boot_mtimes.get(k) != v for k, v in cur_mtimes.items())
-        digest = generate_24h_digest(
+        live = state_provider() if state_provider is not None else {}
+        digest = await asyncio.to_thread(
+            generate_24h_digest,
             store,
+            research=live.get("research"),
             digests_dir=digests_dir,
             logs_dir=ROOT_DIR / "logs",
             capital_pool=DEFAULT_CAPITAL_POOL,
