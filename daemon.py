@@ -1135,7 +1135,12 @@ class CryptoDeskDaemon:
             u_reg = self._regime_1h.get(u)
             if u_reg:
                 u_gap = float(u_reg.get("ema_gap_pct") or 0.0)
-                if (direction == "BULL" and u_gap < -0.0002) or (direction == "BEAR" and u_gap > 0.0002):
+                if (direction == "BULL" and u_gap <= -0.0015) or (direction == "BEAR" and u_gap >= 0.0015):
+                    if not lenient:
+                        return "OWN_1H_TREND_MISMATCH", 1.0, ""
+                    soft_scale *= 0.5
+                    soft_tags.append("SOFT:OWN_1H_TREND_MISMATCH")
+                elif (direction == "BULL" and u_gap < -0.0002) or (direction == "BEAR" and u_gap > 0.0002):
                     soft_scale *= 0.5
                     soft_tags.append("SOFT:OWN_1H_TREND_MISMATCH")
 
