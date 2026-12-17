@@ -1,4 +1,5 @@
 """Paper execution, risk and dashboard reconciliation."""
+
 from __future__ import annotations
 
 import json
@@ -6,7 +7,7 @@ import json
 import pytest
 
 from core.clock import now_ms
-from core.models import BookSnapshot, ExitPlan, Order, Signal
+from core.models import BookSnapshot, ContractSpec, ExitPlan, Order, Signal
 from core.quant_decisions import position_outcomes
 from daemon import CryptoDeskDaemon
 from dashboard.app import _enrich_position_metrics
@@ -28,7 +29,18 @@ def test_partial_settles_once_and_stop_never_loosens(tmp_path, side, stop, worse
     ts = now_ms()
     key = "DELTA_PERP:BTCUSD"
     sig = Signal("s", "trial", key, side, 10, 100, ts, exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.06))
-    pos = book.open_position(sig, Order("o", "s", key, side, 10, 100, 10, "FILLED", ts))
+    pos = book.open_position(
+        sig,
+        Order("o", "s", key, side, 10, 100, 10, "FILLED", ts),
+        spec=ContractSpec(
+            instrument_key=key,
+            trading_symbol="BTCUSD",
+            exchange="DELTA",
+            instrument_type="FUTURES",
+            underlying="BTC",
+            contract_value=1.0,
+        ),
+    )
     pid = pos.position_id
     pos.unrealized_pnl = 100
     close = "SELL" if side == "BUY" else "BUY"
@@ -54,9 +66,25 @@ def test_margin_and_short_option_depth(tmp_path):
     _, cap = desk._compute_sizing_limits(1, 2, instrument_type="OPTIONS", side="SELL", book=book)
     assert cap == 3
     for instrument, side in [("OPTIONS", "SELL"), ("OPTIONS", "BUY"), ("FUTURES", "BUY")]:
-        args = dict(instrument_type=instrument, side=side, qty=17, contract_value=0.001, initial_margin_pct=0.08716)
-        expected = desk.risk_gate.estimate_margin_inr(price=47555, **args)
-        data = _enrich_position_metrics({"entry_price": 47555, **args}, usd_inr_rate=desk.risk_gate.usd_inr_rate)
+        expected = desk.risk_gate.estimate_margin_inr(
+            price=47555,
+            instrument_type=instrument,
+            side=side,
+            qty=17,
+            contract_value=0.001,
+            initial_margin_pct=0.08716,
+        )
+        data = _enrich_position_metrics(
+            {
+                "entry_price": 47555,
+                "instrument_type": instrument,
+                "side": side,
+                "qty": 17,
+                "contract_value": 0.001,
+                "initial_margin_pct": 0.08716,
+            },
+            usd_inr_rate=desk.risk_gate.usd_inr_rate,
+        )
         assert data["margin_used_inr"] == round(expected, 2)
 
 
@@ -65,8 +93,17 @@ def test_paper_context_and_ledger_separation(tmp_path):
     desk.bootstrap_universe(fetch_live_products=False)
     key = desk.resolver.resolve_perpetual("BTC").instrument_key
     ts = now_ms()
-    sig = Signal("s", "btc_fut_trend_breakout_sh_tight", key, "BUY", 1, 47000, ts,
-                 underlying="BTC", exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.04))
+    sig = Signal(
+        "s",
+        "btc_fut_trend_breakout_sh_tight",
+        key,
+        "BUY",
+        1,
+        47000,
+        ts,
+        underlying="BTC",
+        exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.04),
+    )
     pos, reason = desk._process_signal(sig, auto_size=False, apply_smart_filters=False)
     assert pos, reason
     ctx = json.loads(pos.entry_context_json)

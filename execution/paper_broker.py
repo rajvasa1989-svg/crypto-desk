@@ -36,6 +36,25 @@ class FeeBreakdown:
     effective_rate_bps: float
 
 
+_RWA_SYMBOLS: frozenset[str] = frozenset({"XAUT", "PAXG", "SLVON", "CRUDE", "GOLD", "SILVER"})
+_MAJOR_CRYPTO: frozenset[str] = frozenset({"BTC", "ETH"})
+
+
+def _effective_fallback_slippage_bps(
+    base_bps: float, *, instrument_type: str = "", underlying: str = ""
+) -> float:
+    """FIX-33: Scale missing/stale-book slippage penalty by instrument liquidity class."""
+    itype = (instrument_type or "").upper()
+    u = (underlying or "").upper()
+    if itype == "OPTIONS":
+        return max(float(base_bps), 45.0)
+    if u in _RWA_SYMBOLS:
+        return max(float(base_bps), 15.0)
+    if u and u not in _MAJOR_CRYPTO:
+        return max(float(base_bps), 8.0)
+    return float(base_bps)
+
+
 def sweep_orderbook(
     *,
     side: str,
@@ -46,6 +65,8 @@ def sweep_orderbook(
     now_ts_ms: int | None = None,
     max_book_age_ms: int = 15_000,
     price_band_pct: float | None = None,
+    instrument_type: str = "",
+    underlying: str = "",
 ) -> tuple[float, float]:
     """Simulate market-order sweep across top-15 L2 book levels; returns (fill_price, slippage_bps)."""
     if qty <= 0 or not math.isfinite(ref_price) or ref_price <= 0.0:
@@ -72,8 +93,11 @@ def sweep_orderbook(
                 if rem <= 0:
                     break
             if rem > 0 and prices:
-                # Sweep residual at worst visible level + 2 bps impact
-                tail_p = prices[-1] * (1.0002 if is_buy else 0.9998)
+                # FIX-32: Depth-scaled residual market impact instead of flat 2 bps
+                overshoot = rem / max(1, filled)
+                tail_bps = min(250.0, 5.0 + 15.0 * overshoot)
+                tail_mult = 1.0 + (tail_bps / 10_000.0) if is_buy else 1.0 - (tail_bps / 10_000.0)
+                tail_p = prices[-1] * tail_mult
                 cost += rem * tail_p
                 filled += rem
             if filled > 0:
@@ -86,9 +110,12 @@ def sweep_orderbook(
                     slip = -slip
                 return fill_px, round(slip, 3)
 
-    mult = 1.0 + (fallback_slippage_bps / 10_000.0) if is_buy else 1.0 - (fallback_slippage_bps / 10_000.0)
+    eff_fb = _effective_fallback_slippage_bps(
+        fallback_slippage_bps, instrument_type=instrument_type, underlying=underlying
+    )
+    mult = 1.0 + (eff_fb / 10_000.0) if is_buy else 1.0 - (eff_fb / 10_000.0)
     fill_px = ref_price * mult
-    return fill_px, float(fallback_slippage_bps)
+    return fill_px, float(eff_fb)
 
 
 def calculate_delta_charges(
@@ -246,23 +273,24 @@ class PaperBroker:
     ) -> Order:
         eff_ts = ts_ms if ts_ms is not None else signal.ts_ms
         band_pct = spec.price_band_pct if (spec is not None and spec.price_band_pct > 0.0) else None
+        itype = spec.instrument_type if spec is not None else signal.instrument_type
+        underlying = spec.underlying if spec is not None else signal.underlying
         is_maker = str(signal.meta.get("order_type") or "").upper() == "MAKER"
-        if is_maker:
+        book_fresh = book is not None and (book.ts_ms <= 0 or (eff_ts - book.ts_ms) <= 15_000)
+        has_two_sided_book = (
+            book_fresh
+            and book is not None
+            and bool(book.bid_prices and book.ask_prices and book.bid_prices[0] > 0.0 and book.ask_prices[0] > 0.0)
+        )
+        # FIX-34: Maker orders require a fresh two-sided book and incur spread-scaled adverse selection;
+        # without a fresh book, fall back to taker sweep.
+        if is_maker and has_two_sided_book and book is not None:
             is_buy = signal.side.upper() == "BUY"
-            book_fresh = book is not None and (book.ts_ms <= 0 or (eff_ts - book.ts_ms) <= 15_000)
-            if book_fresh and book is not None:
-                passive_px = (
-                    book.bid_prices[0]
-                    if (is_buy and book.bid_prices and book.bid_prices[0] > 0.0)
-                    else (
-                        book.ask_prices[0]
-                        if (not is_buy and book.ask_prices and book.ask_prices[0] > 0.0)
-                        else signal.ref_price
-                    )
-                )
-            else:
-                passive_px = signal.ref_price
-            adverse_bps = 2.0
+            b0, a0 = float(book.bid_prices[0]), float(book.ask_prices[0])
+            mid = 0.5 * (b0 + a0)
+            spread_bps = ((a0 - b0) / mid) * 10_000.0 if mid > 0.0 and a0 >= b0 else 0.0
+            passive_px = b0 if is_buy else a0
+            adverse_bps = max(3.5, 0.35 * spread_bps)
             fill_px = passive_px * (1.0 + adverse_bps / 10_000.0 if is_buy else 1.0 - adverse_bps / 10_000.0)
             slip_bps = (
                 round((((fill_px - signal.ref_price) / signal.ref_price) * 10_000.0) * (1.0 if is_buy else -1.0), 3)
@@ -270,6 +298,7 @@ class PaperBroker:
                 else adverse_bps
             )
         else:
+            is_maker = False
             fill_px, slip_bps = sweep_orderbook(
                 side=signal.side,
                 qty=signal.qty,
@@ -278,6 +307,8 @@ class PaperBroker:
                 fallback_slippage_bps=self.fallback_slippage_bps,
                 now_ts_ms=eff_ts,
                 price_band_pct=band_pct,
+                instrument_type=itype,
+                underlying=underlying,
             )
         fees = calculate_delta_charges(
             spec=spec,
@@ -316,22 +347,22 @@ class PaperBroker:
     ) -> Order:
         exit_side = "SELL" if side.upper() == "BUY" else "BUY"
         band_pct = spec.price_band_pct if (spec is not None and spec.price_band_pct > 0.0) else None
-        if is_maker:
+        itype = spec.instrument_type if spec is not None else ""
+        underlying = spec.underlying if spec is not None else ""
+        book_fresh = book is not None and (book.ts_ms <= 0 or (ts_ms - book.ts_ms) <= 15_000)
+        has_two_sided_book = (
+            book_fresh
+            and book is not None
+            and bool(book.bid_prices and book.ask_prices and book.bid_prices[0] > 0.0 and book.ask_prices[0] > 0.0)
+        )
+        # FIX-34: Maker exits require fresh two-sided book + spread-scaled adverse selection; else taker.
+        if is_maker and has_two_sided_book and book is not None:
             is_buy_exit = exit_side == "BUY"
-            book_fresh = book is not None and (book.ts_ms <= 0 or (ts_ms - book.ts_ms) <= 15_000)
-            if book_fresh and book is not None:
-                passive_px = (
-                    book.bid_prices[0]
-                    if (is_buy_exit and book.bid_prices and book.bid_prices[0] > 0.0)
-                    else (
-                        book.ask_prices[0]
-                        if (not is_buy_exit and book.ask_prices and book.ask_prices[0] > 0.0)
-                        else ref_price
-                    )
-                )
-            else:
-                passive_px = ref_price
-            adverse_bps = 1.5
+            b0, a0 = float(book.bid_prices[0]), float(book.ask_prices[0])
+            mid = 0.5 * (b0 + a0)
+            spread_bps = ((a0 - b0) / mid) * 10_000.0 if mid > 0.0 and a0 >= b0 else 0.0
+            passive_px = b0 if is_buy_exit else a0
+            adverse_bps = max(3.5, 0.40 * spread_bps)
             fill_px = passive_px * (
                 1.0 + adverse_bps / 10_000.0 if is_buy_exit else 1.0 - adverse_bps / 10_000.0
             )
@@ -344,6 +375,7 @@ class PaperBroker:
                 else adverse_bps
             )
         else:
+            is_maker = False
             fill_px, slip_bps = sweep_orderbook(
                 side=exit_side,
                 qty=qty,
@@ -352,6 +384,8 @@ class PaperBroker:
                 fallback_slippage_bps=self.fallback_slippage_bps,
                 now_ts_ms=ts_ms,
                 price_band_pct=band_pct,
+                instrument_type=itype,
+                underlying=underlying,
             )
         fees = calculate_delta_charges(
             spec=spec,

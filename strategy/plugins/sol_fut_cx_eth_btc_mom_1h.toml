@@ -1,7 +1,7 @@
 strategy_id = "sol_fut_cx_eth_btc_mom_1h"
 underlying = "SOL"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesCrossAssetMomFadeStrategy"
 enabled = true
 lifecycle_state = "SHADOW"
 strike_spec = "PERP"

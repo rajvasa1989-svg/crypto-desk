@@ -2,6 +2,8 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
+  const RWA_SET = new Set(["XAUT", "SLVON", "CRUDE"]);
+  const isRwa = (u) => RWA_SET.has(String(u || "").toUpperCase());
   const on = (id, evt, fn) => { const el = $(id); if (el) el.addEventListener(evt, fn); };
 
   const state = {
@@ -24,6 +26,7 @@
     edgeInstrument: "ALL",
     latest: null,
     prevPrices: {},
+    sparkCache: {},
     pendingSafetyAction: null,
     savedViews: [],
     logsLoadedOnce: false,
@@ -240,15 +243,15 @@
     $("drawerTitle").textContent = `${trade.strategy_id} · ${trade.underlying} (${trade.instrument_type})`;
     $("drawerSub").textContent = `${trade.instrument_key} · ${trade.side} · ${trade.exit_reason}`;
     const totalChg = Number(trade.charges || 0);
-    const baseFee = totalChg / 1.18;
-    const gstFee = totalChg - baseFee;
+    const baseFee = trade.base_fee_inr != null ? Number(trade.base_fee_inr) : null;
+    const gstFee = trade.gst_inr != null ? Number(trade.gst_inr) : null;
     const body = $("drawerBody");
     body.innerHTML = `
       <div class="forensics-chart-wrap"><canvas id="drawerForensicsCanvas"></canvas></div>
       <div class="drawer-grid">
         <div class="drawer-stat"><span>Net P&amp;L (INR)</span><strong class="${pnlCls(trade.net_pnl)}">${fmtInr(trade.net_pnl, true)}</strong><div class="sub-cell">${trade.r_multiple != null ? `${Number(trade.r_multiple) >= 0 ? "+" : ""}${Number(trade.r_multiple).toFixed(2)}R` : ""}</div></div>
         <div class="drawer-stat"><span>Gross P&amp;L</span><strong>${fmtInr(trade.gross_pnl, true)}</strong><div class="sub-cell">MFE ${Number(trade.mfe_pct || 0).toFixed(2)}% · MAE ${Number(trade.mae_pct || 0).toFixed(2)}%</div></div>
-        <div class="drawer-stat"><span>Delta Fees + 18% GST</span><strong>${fmtInr(totalChg)}</strong><div class="sub-cell">Base ${fmtInr(baseFee)} + GST ${fmtInr(gstFee)}</div></div>
+        <div class="drawer-stat"><span>Delta Fees + 18% GST</span><strong>${fmtInr(totalChg)}</strong><div class="sub-cell" id="drawerFeeSplit">${baseFee != null && gstFee != null ? `Base ${fmtInr(baseFee)} + GST ${fmtInr(gstFee)}` : "Loading tax split..."}</div></div>
         <div class="drawer-stat"><span>8h Funding Paid</span><strong>${fmtInr(trade.funding_paid || 0)}</strong></div>
         <div class="drawer-stat"><span>Entry → Exit (USD)</span><strong>$${fmtPx(trade.entry_price)} → $${fmtPx(trade.exit_price)}</strong></div>
         <div class="drawer-stat"><span>Slippage / Hold</span><strong>${Number(trade.slippage_bps || 0).toFixed(1)} bps · ${fmtHold(trade.opened_ts_ms, trade.closed_ts_ms)}</strong><div class="sub-cell">${esc(fmtTradeSpanIst(trade.opened_ts_ms, trade.closed_ts_ms))}</div></div>
@@ -275,6 +278,9 @@
         .then((detail) => {
           const wrap = $("drawerOrdersWrap");
           if (!wrap || !detail) return;
+          if (detail.trade && detail.trade.base_fee_inr != null && $("drawerFeeSplit")) {
+            $("drawerFeeSplit").textContent = `Base ${fmtInr(detail.trade.base_fee_inr)} + GST ${fmtInr(detail.trade.gst_inr)}`;
+          }
           const ords = detail.orders || [];
           if (!ords.length) {
             wrap.innerHTML = '<div class="empty-cell">No matching order records stored for this trade.</div>';
@@ -358,67 +364,38 @@
   function buildPriceRail(pos) {
     const entry = Number(pos.entry_price || 0);
     const ltp = Number(pos.last_price || entry);
-    const isBuy = String(pos.side || "BUY").toUpperCase() === "BUY";
-    const sl = Number(pos.stop_price || (isBuy ? entry * 0.98 : entry * 1.02));
-    const railSl = Number(pos.initial_stop_price || sl);
-    const tgt = Number(pos.target_price || (isBuy ? entry * 1.04 : entry * 0.96));
-    const usdInr = Number(pos.usd_inr_rate || 85);
-
-    let trailAct = Number(pos.trail_activate_pct || 0);
-    let trailStep = Number(pos.trail_step_pct || 0);
-    if (!(trailAct > 0) && state.latest && Array.isArray(state.latest.strategies)) {
-      const matchStrat = state.latest.strategies.find((s) => s.strategy_id === pos.strategy_id);
-      if (matchStrat && matchStrat.exit_plan) {
-        if (matchStrat.exit_plan.trail_activate_pct) trailAct = Number(matchStrat.exit_plan.trail_activate_pct);
-        if (matchStrat.exit_plan.trail_step_pct) trailStep = Number(matchStrat.exit_plan.trail_step_pct);
-      }
-    }
-
-    // Oriented SL -> Entry -> Lock -> Target (0% = initial SL, 100% = Target for BOTH LONG & SHORT)
-    const dirSpan = tgt - railSl;
-    const pctOf = (p) => {
-      if (Math.abs(dirSpan) < 1e-9) return 50;
-      return Math.max(2, Math.min(98, ((p - railSl) / dirSpan) * 100));
-    };
-
-    const ePct = pctOf(entry);
-    const lPct = pctOf(ltp);
+    const sl = Number(pos.stop_price || 0);
+    const tgt = Number(pos.target_price || 0);
+    const rail = pos.price_rail || {};
+    const isBuy = rail.is_buy != null ? Boolean(rail.is_buy) : String(pos.side || "BUY").toUpperCase() === "BUY";
+    const ePct = Number(rail.entry_pct ?? 50);
+    const lPct = Number(rail.mark_pct ?? 50);
+    const lockPct = rail.lock_pct != null ? Number(rail.lock_pct) : null;
+    const fillLeft = Number(rail.fill_left_pct ?? Math.min(ePct, lPct));
+    const fillW = Number(rail.fill_width_pct ?? Math.abs(lPct - ePct));
     const fav = isBuy ? ltp >= entry : ltp <= entry;
-    const fillLeft = Math.min(ePct, lPct);
-    const fillW = Math.abs(lPct - ePct);
+    const lockActive = Boolean(rail.lock_active || pos.trail_active);
+    const badgeState = String(rail.state_badge || "OPEN");
+    const floorNet = rail.lock_net_floor_inr != null ? Number(rail.lock_net_floor_inr) : null;
 
-    const qty = Math.max(1, Number(pos.qty || 1));
-    const cv = Number(pos.contract_value || 1);
-    const unitInr = qty * cv * usdInr;
-    const stopInProfit = (isBuy && sl > entry) || (!isBuy && sl < entry);
-    const trailArmed = Boolean(pos.trail_active);
-    let markPct = null;
     let subHtml = "";
     let statePill = '<span class="pill pill-muted">Open Risk</span>';
-    if (trailArmed || stopInProfit) {
-      markPct = pctOf(sl);
-      const floorTxt = fmtInr((isBuy ? sl - entry : entry - sl) * unitInr, true);
-      statePill = `<span class="pill pill-green">${trailArmed ? "Trailing" : "BE Lock"}</span>`;
-      subHtml = `<div class="pos-rail-sub locked"><span>Gross at stop ≈ ${floorTxt}</span><span>Stop ${fmtPx(sl)}</span></div>`;
-    } else if ((pos.trail_trigger_price || (trailAct > 0 && entry > 0))) {
-      const trailTriggerPx = Number(pos.trail_trigger_price || (isBuy ? entry * (1 + trailAct) : entry * (1 - trailAct)));
-      markPct = pctOf(trailTriggerPx);
-      let plannedFloor = pos.planned_lock_floor_inr != null ? Math.round(Number(pos.planned_lock_floor_inr)) : null;
-      if (plannedFloor == null) {
-        const floorPx = isBuy ? trailTriggerPx * (1 - trailStep) : trailTriggerPx * (1 + trailStep);
-        const diff = isBuy ? (floorPx - entry) : (entry - floorPx);
-        plannedFloor = Math.max(0, Math.round(diff * unitInr));
-      }
+    if (badgeState === "LOCKED" || lockActive) {
+      statePill = `<span class="pill pill-green">${pos.trail_active ? "Trailing" : "BE Lock"}</span>`;
+      const floorTxt = floorNet != null ? fmtInr(floorNet, true) : "—";
+      subHtml = `<div class="pos-rail-sub locked"><span>Net floor ≈ ${floorTxt}</span><span>Stop ${fmtPx(sl)}</span></div>`;
+    } else if (badgeState === "ARMED" && pos.trail_trigger_price) {
       statePill = '<span class="pill pill-amber">Watch Lock</span>';
-      subHtml = `<div class="pos-rail-sub armed-watch" title="Estimated gross P&L at the initial trailing stop. Actual fills depend on liquidity, fees and slippage."><span>Trail @ ${fmtPx(trailTriggerPx)}</span><span>Est. gross +₹${plannedFloor.toLocaleString("en-IN")}</span></div>`;
+      const floorTxt = floorNet != null ? fmtInr(floorNet, true) : "—";
+      subHtml = `<div class="pos-rail-sub armed-watch" title="Backend-computed net P&L floor at initial trailing stop after estimated charges."><span>Trail @ ${fmtPx(pos.trail_trigger_price)}</span><span>Est. net ${floorTxt}</span></div>`;
     }
 
-    const slLabel = trailArmed || stopInProfit ? `SL* ${fmtPx(sl)}` : `SL ${fmtPx(sl)}`;
-    const lockZoneHtml = stopInProfit
-      ? `<div class="pos-rail-lock-fill" style="left:${Math.min(ePct, markPct)}%;width:${Math.abs(markPct - ePct)}%"></div>`
+    const slLabel = lockActive ? `SL* ${fmtPx(sl)}` : `SL ${fmtPx(sl)}`;
+    const lockZoneHtml = lockActive && lockPct != null
+      ? `<div class="pos-rail-lock-fill" style="left:${Math.min(ePct, lockPct)}%;width:${Math.abs(lockPct - ePct)}%"></div>`
       : "";
-    const trailMarkHtml = markPct != null
-      ? `<div class="pos-rail-trail-mark ${trailArmed || stopInProfit ? "locked" : ""}" style="left:${markPct}%"></div>`
+    const trailMarkHtml = lockPct != null && badgeState !== "OPEN"
+      ? `<div class="pos-rail-trail-mark ${lockActive ? "locked" : ""}" style="left:${lockPct}%"></div>`
       : "";
 
     return `
@@ -1108,8 +1085,7 @@
     const risk = snap.risk || {};
     const wins = Number(kpis.day_wins || 0);
     const losses = Number(kpis.day_losses || 0);
-    const limit = Math.max(1, Number(risk.daily_loss_limit_inr || 5000));
-    const slUsedPct = (Math.max(0, -Number(risk.daily_total_pnl || 0)) / limit) * 100;
+    const slUsedPct = Number(risk.daily_sl_used_pct || 0);
     const slHigh = slUsedPct > 75;
 
     const prev = state.prevChimeState;
@@ -1134,23 +1110,23 @@
     const market = snap.market || {};
     const pausedSet = new Set(risk.paused_underlyings || []);
 
-    const initCap = Number(risk.initial_capital || 50000);
+    const initCap = Number(risk.initial_capital || 0);
     const rollCap = Number(risk.rolling_capital ?? initCap);
     const usableCap = Number(risk.usable_capital ?? 0);
-    const openCnt = (snap.positions || []).length;
+    const openCnt = Number(kpis.open_positions_count ?? (snap.positions || []).length);
     const openUnreal = Number(risk.unrealized_pnl || 0);
-    const settledNet = rollCap - initCap;
-    const retPct = initCap > 0 ? (settledNet / initCap) * 100 : 0;
+    const retPct = Number(risk.return_pct || 0);
+    const usablePct = Number(risk.usable_pct || 0);
 
     $("kpiCapital").textContent = fmtInr(rollCap);
-    $("kpiCapitalSub").textContent = `Usable (${rollCap > 0 ? (100 * usableCap / rollCap).toFixed(1) : "0"}%): ${fmtInr(usableCap)} · Settled vs ${fmtInr(initCap)}: ${retPct >= 0 ? "+" : ""}${retPct.toFixed(1)}%`;
+    $("kpiCapitalSub").textContent = `Usable (${usablePct.toFixed(1)}%): ${fmtInr(usableCap)} · Settled vs ${fmtInr(initCap)}: ${retPct >= 0 ? "+" : ""}${retPct.toFixed(1)}%`;
 
     const realPnl = Number(risk.daily_realized_pnl || 0);
     const dayPnl = Number(risk.daily_total_pnl || 0);
     const dayWins = Number(kpis.day_wins || 0);
     const dayLosses = Number(kpis.day_losses || 0);
     const dayClosed = dayWins + dayLosses;
-    const dayWr = dayClosed > 0 ? ((dayWins / dayClosed) * 100).toFixed(0) : "0";
+    const dayWr = Number(kpis.day_win_rate_pct || 0).toFixed(0);
     $("kpiTodayPnl").textContent = fmtInr(dayPnl, true);
     $("kpiTodayPnl").className = "hero-pnl-val " + pnlCls(dayPnl);
     if (openCnt > 0 || Math.abs(openUnreal) >= 0.01) {
@@ -1211,41 +1187,45 @@
     $("kpiUtilPct").textContent = `${utilPct.toFixed(1)}%`;
     const marks = snap.gate_funnel?.blocked_marks_24h || {};
     $("kpiMarginSub").textContent = [
-      `Idle ${fmtInr(Math.max(0, usableCap - usedMargin))}`,
+      `Idle ${fmtInr(risk.idle_margin ?? 0)}`,
       `Exposure ${fmtInr(risk.total_notional_inr || 0)} (${Number(risk.effective_leverage || 0).toFixed(2)}×)`,
       risk.paper_allocation_trial ? "Paper sizing trial" : "",
       marks.blocked ? `24h · ${marks.blocked} tracked blocks` : "",
       marks.observed ? `${marks.favorable}/${marks.observed} favorable at 15m (gross)` : ""
     ].filter(Boolean).join(" · ");
-    if (utilPct >= 85) setCardAlert("alertMargin", "red", `High utilization (${utilPct.toFixed(0)}%)`);
-    else if (utilPct >= 70) setCardAlert("alertMargin", "amber", `Elevated margin (${utilPct.toFixed(0)}%)`);
-    else setCardAlert("alertMargin", "", "");
+    const mAlert = risk.margin_alert || { level: "ok", message: "" };
+    setCardAlert("alertMargin", mAlert.level === "ok" ? "" : mAlert.level, mAlert.message || "");
 
     $("kpiOpenCount").textContent = `${openCnt} Open`;
     $("kpiOpenCount").className = "rail-count-pill" + (openCnt > 0 ? " active" : "");
     $("kpiOpenPnl").textContent = fmtInr(openUnreal, true);
     $("kpiOpenPnl").className = "rail-pnl-big " + pnlCls(openUnreal);
-    const allS = snap.strategies || [];
-    const paperS = allS.filter((s) => String(s.lifecycle_state || "PAPER").toUpperCase() !== "SHADOW");
-    const shadowS = allS.length - paperS.length;
-    const paperFut = paperS.filter((s) => String(s.instrument_type || "FUTURES").toUpperCase() !== "OPTIONS").length;
-    const paperOpt = paperS.length - paperFut;
-    if ($("kpiOpenSub")) $("kpiOpenSub").textContent = `${paperS.length} paper · ${paperFut} Fut (Dyn Isolated) + ${paperOpt} Opt (+${shadowS} shadow)`;
-    if ($("btnLtypeAll")) $("btnLtypeAll").textContent = `All Paper (${paperS.length})`;
-    if ($("btnLtypeFut")) $("btnLtypeFut").textContent = `Futures (${paperFut})`;
-    if ($("btnLtypeOpt")) $("btnLtypeOpt").textContent = `Options (${paperOpt})`;
+    const uc = kpis.universe_counts || {};
+    const paperCntU = Number(uc.paper_strats || 0);
+    const shadowCntU = Number(uc.shadow_strats || 0);
+    const paperFutU = Number(uc.paper_fut || 0);
+    const paperOptU = Number(uc.paper_opt || 0);
+    if ($("kpiOpenSub")) $("kpiOpenSub").textContent = `${paperCntU} paper · ${paperFutU} Fut (Dyn Isolated) + ${paperOptU} Opt (+${shadowCntU} shadow)`;
+    if ($("btnLtypeAll")) $("btnLtypeAll").textContent = `All Paper (${paperCntU})`;
+    if ($("btnLtypeFut")) $("btnLtypeFut").textContent = `Futures (${paperFutU})`;
+    if ($("btnLtypeOpt")) $("btnLtypeOpt").textContent = `Options (${paperOptU})`;
+    if ($("btnLgroupAll") && uc.total != null) $("btnLgroupAll").textContent = `All (${uc.total})`;
+    if ($("btnLgroupCrypto") && uc.crypto != null) $("btnLgroupCrypto").textContent = `Crypto (${uc.crypto})`;
+    if ($("btnLgroupRwa") && uc.rwa != null) $("btnLgroupRwa").textContent = `Metals & RWA (${uc.rwa})`;
+    if ($("btnTgroupAll") && uc.total != null) $("btnTgroupAll").textContent = `All (${uc.total})`;
+    if ($("btnTgroupCrypto") && uc.crypto != null) $("btnTgroupCrypto").textContent = `Crypto (${uc.crypto})`;
+    if ($("btnTgroupRwa") && uc.rwa != null) $("btnTgroupRwa").textContent = `Metals & RWA (${uc.rwa})`;
+    if ($("btnBookShadow") && uc.shadow_strats != null) $("btnBookShadow").textContent = `Shadow (${shadowCntU}S)`;
     const openCardEl = $("kpiOpenPnl").closest(".rail-card");
     if (openCardEl) {
       openCardEl.className = "card rail-card " + (openCnt === 0 ? "accent-blue" : openUnreal < 0 ? "accent-red" : "accent-green");
     }
 
-    const limit = Number(risk.daily_loss_limit_inr || 5000);
-    const usedLoss = Math.max(0, -dayPnl);
-    const remBuf = Math.max(0, limit - usedLoss);
-    const usedPct = Math.min(100, (usedLoss / Math.max(1, limit)) * 100);
+    const remBuf = Number(risk.daily_sl_remaining_inr ?? 0);
+    const usedPct = Number(risk.daily_sl_used_pct ?? 0);
     const openRisk = Number(risk.open_risk_at_stop_inr || 0);
-    const openRiskCap = Number(risk.open_risk_cap_inr || limit * 0.8);
-    const openRiskPct = Number(risk.open_risk_util_pct || 0);
+    const openRiskCap = Number(risk.open_risk_cap_inr || 0);
+    const openRiskPct = Number(risk.open_risk_pct ?? risk.open_risk_util_pct ?? 0);
     $("kpiLossBuf").textContent = fmtInr(remBuf);
     $("kpiLossBuf").className = "rail-val " + (usedPct > 70 ? "neg" : usedPct > 35 ? "warn" : "pos");
     $("kpiLossBufSub").textContent = `${usedPct.toFixed(0)}% SL used · Open risk ${openRiskPct.toFixed(0)}%: ${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`;
@@ -1255,7 +1235,7 @@
     }
     const slFillEl = $("slRiskFill");
     if (slFillEl) {
-      const meterPct = Math.min(100, Math.max(0, Math.max(usedPct, openRiskPct, utilPct)));
+      const meterPct = Number(risk.meter_pct ?? 0);
       slFillEl.style.width = `${meterPct.toFixed(1)}%`;
       slFillEl.className = "sl-progress-fill " + (meterPct >= 75 ? "tone-red" : meterPct >= 45 ? "tone-amber" : "tone-green");
     }
@@ -1263,39 +1243,21 @@
     else if (usedPct >= 45) setCardAlert("alertDailySl", "amber", `Drawdown watch (${usedPct.toFixed(0)}% used)`);
     else setCardAlert("alertDailySl", "", "");
 
-    // Desk Pulse & Streak (#kpiCorr DOM ID preserved)
+    // Desk Pulse & Streak (#kpiCorr DOM ID preserved — backend canonical kpis.desk_streak)
     const ft = snap.funding_telemetry || {};
-    const sortedTrades = (snap.trades || []).filter(t => t.position_net_inr != null).sort(
-      (a, b) => Number(b.closed_ts_ms || 0) - Number(a.closed_ts_ms || 0)
-    );
-    let streakCount = 0;
-    let streakType = "FLAT";
-    for (let i = 0; i < sortedTrades.length; i++) {
-      const np = Number(sortedTrades[i].position_net_inr || 0);
-      if (np === 0) continue;
-      const curType = np > 0 ? "W" : "L";
-      if (streakType === "FLAT") {
-        streakType = curType;
-        streakCount = 1;
-      } else if (curType === streakType) {
-        streakCount += 1;
-      } else {
-        break;
-      }
-    }
-    const lockCnt = (snap.scanner || []).filter((r) => r.status === "STREAK_LOCK").length;
-    const streakLabel = streakType === "FLAT" ? "Even (0)" : `${streakType}${streakCount} Streak`;
+    const ds = kpis.desk_streak || { label: "Even (0)", tone: "", last_closed_ts_ms: 0, streak_lock_count: 0 };
+    const lockCnt = Number(ds.streak_lock_count || 0);
     const fundCountdown = ft.countdown_label ? `Fund ${ft.countdown_label}` : `Next ${ft.next_settlement_utc || "--"}`;
     const kpiCorrEl = $("kpiCorr");
     if (kpiCorrEl) {
-      kpiCorrEl.textContent = `${streakLabel} · ${fundCountdown}`;
-      kpiCorrEl.className = "rail-val " + (lockCnt > 0 || (streakType === "L" && streakCount >= 2) ? "neg" : streakType === "W" && streakCount >= 2 ? "pos" : "");
+      kpiCorrEl.textContent = `${ds.label || "Even (0)"} · ${fundCountdown}`;
+      kpiCorrEl.className = "rail-val " + (ds.tone || "");
     }
     const pulseSubEl = $("kpiPulseSub");
     if (pulseSubEl) {
       let lastAgo = "No closed trades yet";
-      if (sortedTrades.length && sortedTrades[0].closed_ts_ms) {
-        const diffMin = Math.max(0, Math.round((Date.now() - Number(sortedTrades[0].closed_ts_ms)) / 60000));
+      if (ds.last_closed_ts_ms) {
+        const diffMin = Math.max(0, Math.round((Date.now() - Number(ds.last_closed_ts_ms)) / 60000));
         lastAgo = diffMin < 1 ? "Just now" : diffMin < 60 ? `${diffMin}m ago` : `${Math.floor(diffMin / 60)}h ${diffMin % 60}m ago`;
       }
       pulseSubEl.textContent = `Last closed: ${lastAgo} · ${lockCnt ? `${lockCnt} streak-locked` : "0 streak locks"}`;
@@ -1376,9 +1338,9 @@
         const myShadowCnt = myAllStrats.length - myStrats.length;
         const totalTrades = Number(u.trades || 0);
         const wins = Number(u.wins || 0);
-        const losses = Math.max(0, totalTrades - wins);
-        const net = Number(u.net_pnl || 0) + Number(u.unrealized_pnl || 0);
-        const wr = totalTrades ? ((wins / totalTrades) * 100).toFixed(0) : "0";
+        const losses = Number(u.losses ?? 0);
+        const net = Number(u.total_net_inr ?? u.net_pnl ?? 0);
+        const wr = Number(u.win_rate_pct ?? 0).toFixed(0);
         const fnd = m.funding_rate != null ? `${(Number(m.funding_rate) * 100).toFixed(4)}%` : "—";
 
         const posOnU = allPos.filter((p) => p.underlying === u.underlying);
@@ -1426,14 +1388,8 @@
             const allLong = posOnU.every((p) => p.side === "BUY");
             const allShort = posOnU.every((p) => p.side === "SELL");
             const dirTxt = allLong ? "IN LONG" : allShort ? "IN SHORT" : `IN ${posOnU.length} LIVE`;
-            const openPnl = posOnU.reduce((acc, p) => acc + Number(p.unrealized_pnl || 0), 0);
-            const totalRisk = posOnU.reduce((acc, p) => acc + Number(p.initial_risk_inr || 0), 0);
-            const rVal =
-              posOnU.length === 1
-                ? Number(posOnU[0].r_multiple || 0)
-                : totalRisk > 0
-                  ? openPnl / totalRisk
-                  : posOnU.reduce((acc, p) => acc + Number(p.r_multiple || 0), 0) / posOnU.length;
+            const openPnl = Number(u.open_pnl_inr ?? 0);
+            const rVal = Number(u.portfolio_r_multiple ?? 0);
             liveInLoss = openPnl < 0;
             radarStateCls = liveInLoss ? "hot-inpos-loss" : "hot-inpos";
             badgeCls = liveInLoss ? "inpos-loss" : "inpos";
@@ -1534,13 +1490,17 @@
       document.querySelectorAll("canvas[data-spark]").forEach((cv) => {
         const u = cv.getAttribute("data-spark");
         const pts = ((market[u] || {}).sparkline) || [];
-        window.DeskCharts.drawSparkline(cv, pts);
+        const key = `${pts.length}:${pts[0] ?? ""}:${pts[pts.length - 1] ?? ""}`;
+        if (state.sparkCache[u] !== key || !cv.width) {
+          state.sparkCache[u] = key;
+          window.DeskCharts.drawSparkline(cv, pts);
+        }
       });
     }
 
     // Open Positions (with R / MFE column)
     const pos = (snap.positions || []).filter((p) => {
-      const grp = ["XAUT", "SLVON", "CRUDE"].includes((p.underlying || "").toUpperCase()) ? "RWA_METALS" : "CRYPTO";
+      const grp = isRwa(p.underlying) ? "RWA_METALS" : "CRYPTO";
       if (state.liveGroup !== "ALL" && grp !== state.liveGroup) return false;
       if (state.liveType !== "ALL" && (p.instrument_type || "FUTURES") !== state.liveType) return false;
       return true;
@@ -1556,10 +1516,9 @@
             const typeShort = isOpt ? "OPT" : "FUT";
             const dirWord = isBuy ? "LONG" : "SHORT";
             const qty = Number(p.qty || 0);
-            const usdInr = Number(p.usd_inr_rate || 85);
-            const notional = p.notional_inr != null ? Number(p.notional_inr) : (Number(p.entry_price || 0) * qty * Number(p.contract_value || 1) * usdInr);
-            const levX = p.leverage_x != null ? Number(p.leverage_x) : (isOpt ? 1.0 : 20.0);
-            const marginUsed = p.margin_used_inr != null ? Number(p.margin_used_inr) : (isOpt ? notional : notional / Math.max(1, levX));
+            const notional = Number(p.notional_inr || 0);
+            const levX = Number(p.leverage_x || 1);
+            const marginUsed = Number(p.margin_used_inr || 0);
             const levLabel = isOpt ? (isBuy ? "Premium" : "Est. collateral") : `${levX.toFixed(1)}x Margin`;
             return `
           <tr data-pid="${esc(p.position_id)}">
@@ -1599,15 +1558,15 @@
     $("radarIndexGrid").innerHTML = visibleUnd
       .map((u) => {
         const m = market[u.underlying] || {};
-        const prev = state.prevPrices[u.underlying];
         const ltp = Number(m.ltp || 0);
-        const flash = prev && ltp > prev ? "tick-up" : prev && ltp < prev ? "tick-down" : "";
+        const flash = "";
         if (ltp > 0) state.prevPrices[u.underlying] = ltp;
         const bq = Number(m.bid_qty || 0);
         const aq = Number(m.ask_qty || 0);
         const hasDepth = bq > 0 || aq > 0;
-        const bidPct = hasDepth ? Math.round((bq / Math.max(1, bq + aq)) * 100) : 50;
+        const bidPct = Number(m.bid_depth_pct ?? 50);
         const depthText = hasDepth ? `${bq} / ${aq}` : "—";
+        const basisTone = m.basis_tone || pnlCls(m.basis_bps);
         return `
           <div class="radar-index-box">
             <div class="radar-index-head">
@@ -1618,7 +1577,7 @@
               <tbody>
                 <tr><td>Bid / Ask</td><td class="num">${fmtPx(m.bid)} / ${fmtPx(m.ask)}</td></tr>
                 <tr><td>Spread</td><td class="num">${Number(m.spread_bps || 0).toFixed(1)} bps</td></tr>
-                <tr><td>Basis (Mark-Spot)</td><td class="num ${Math.abs(Number(m.basis_bps || 0)) >= 10 ? "warn" : pnlCls(m.basis_bps)}">${Number(m.basis_bps || 0) >= 0 ? "+" : ""}${Number(m.basis_bps || 0).toFixed(1)} bps</td></tr>
+                <tr><td>Basis (Mark-Spot)</td><td class="num ${basisTone}">${Number(m.basis_bps || 0) >= 0 ? "+" : ""}${Number(m.basis_bps || 0).toFixed(1)} bps</td></tr>
                 <tr><td>L2 Depth</td><td class="num"><div class="depth-cell"><span>${depthText}</span><div class="depth-bar"><div class="depth-bid-seg" style="width:${bidPct}%"></div><div class="depth-ask-seg" style="width:${100 - bidPct}%"></div></div></div></td></tr>
                 <tr><td>8h Funding</td><td class="num">${m.funding_rate != null ? (Number(m.funding_rate) * 100).toFixed(4) + "%" : "—"}</td></tr>
               </tbody>
@@ -1661,10 +1620,39 @@
     const isShadowMode = state.tradeBookMode === "SHADOW";
     const sourceTrades = isShadowMode ? shadowTrades : paperTrades;
     const filtered = filterTrades(sourceTrades, {}, snap);
-    const matrixFilteredPaper = filterTrades(paperTrades, { ignoreUndStrat: true }, snap);
+    const summaryKey = [
+      state.tradeBookMode, state.tradeRange, state.tradeGroup, state.tradeType,
+      state.tradeQuickView, state.tradeUnderlying, state.tradeStrategy, state.tradeDayFilter,
+      snap.kpis?.total_trades_all_time ?? paperTrades.length,
+    ].join("|");
+    if (state.tradeSummaryKey !== summaryKey && !state.tradeSummaryLoading) {
+      state.tradeSummaryKey = summaryKey;
+      state.tradeSummaryLoading = true;
+      const qs = new URLSearchParams({
+        book: state.tradeBookMode,
+        range: state.tradeRange,
+        group: state.tradeGroup,
+        type: state.tradeType,
+        qview: state.tradeQuickView || "",
+        underlying: state.tradeUnderlying,
+        strategy: state.tradeStrategy,
+        day: state.tradeDayFilter || "",
+      });
+      fetch(`/api/trades/summary?${qs.toString()}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          state.tradeSummaryLoading = false;
+          if (data) {
+            state.tradeSummary = data;
+            if (state.latest) renderTradesTab(state.latest);
+          }
+        })
+        .catch(() => { state.tradeSummaryLoading = false; });
+    }
 
+    const totalAllCount = Number(snap.kpis?.total_trades_all_time ?? paperTrades.length);
     if ($("btnAllTrades")) {
-      $("btnAllTrades").textContent = `All Trades (${paperTrades.length})`;
+      $("btnAllTrades").textContent = `All Trades (${totalAllCount})`;
       const isAllPaperActive =
         !isShadowMode &&
         state.tradeRange === "ALL" &&
@@ -1677,46 +1665,27 @@
       $("btnAllTrades").classList.toggle("active", isAllPaperActive);
     }
 
-    const net = filtered.reduce((a, t) => a + Number(t.net_pnl || 0), 0);
-    const fees = filtered.reduce((a, t) => a + Number(t.charges || 0), 0);
-    const wins = filtered.filter((t) => Number(t.net_pnl) > 0).length;
-    const wr = filtered.length ? ((wins / filtered.length) * 100).toFixed(1) : "0.0";
-    const avgSlip = filtered.length
-      ? (filtered.reduce((a, t) => a + Number(t.slippage_bps || 0), 0) / filtered.length).toFixed(1)
-      : "0.0";
+    const sum = state.tradeSummary || {};
+    const net = Number(sum.net_pnl ?? snap.risk?.cumulative_realized_pnl ?? 0);
+    const fees = Number(sum.charges ?? snap.kpis?.total_charges_inr ?? 0);
+    const totCnt = Number(sum.trades_count ?? totalAllCount);
+    const wins = Number(sum.wins ?? 0);
+    const wr = Number(sum.win_rate_pct ?? snap.kpis?.win_rate_pct ?? 0).toFixed(1);
+    const avgSlip = Number(sum.avg_slip_bps ?? 0).toFixed(1);
     const rangeLabel = state.tradeRange === "TODAY" ? "Today UTC" : state.tradeRange === "7D" ? "7D" : state.tradeRange === "30D" ? "30D" : "Overall";
 
     $("journalSummaryGrid").innerHTML = `
-      <div class="card kpi-card clickable-kpi ${net >= 0 ? "accent-green" : "accent-red"}" data-kpi-jump="all" title="Click to open trade rows below"><div class="kpi-label">${isShadowMode ? "Shadow Net P&amp;L" : "All / Filtered Net P&amp;L"}</div><div class="kpi-value ${pnlCls(net)}">${fmtInr(net, true)}</div><div class="kpi-sub">${rangeLabel} · ${filtered.length} trades &darr;</div></div>
-      <div class="card kpi-card clickable-kpi accent-blue" data-kpi-jump="win" title="Click to filter Winners &amp; view trade rows"><div class="kpi-label">Win Rate</div><div class="kpi-value">${wr}%</div><div class="kpi-sub"><span class="pos">${wins}W</span> / <span class="neg">${filtered.length - wins}L</span>${state.tradeQuickView === "WIN" ? " · Winners" : ""}</div></div>
+      <div class="card kpi-card clickable-kpi ${net >= 0 ? "accent-green" : "accent-red"}" data-kpi-jump="all" title="Click to open trade rows below"><div class="kpi-label">${isShadowMode ? "Shadow Net P&amp;L" : "All / Filtered Net P&amp;L"}</div><div class="kpi-value ${pnlCls(net)}">${fmtInr(net, true)}</div><div class="kpi-sub">${rangeLabel} · ${totCnt} trades &darr;</div></div>
+      <div class="card kpi-card clickable-kpi accent-blue" data-kpi-jump="win" title="Click to filter Winners &amp; view trade rows"><div class="kpi-label">Win Rate</div><div class="kpi-value">${wr}%</div><div class="kpi-sub"><span class="pos">${wins}W</span> / <span class="neg">${Math.max(0, totCnt - wins)}L</span>${state.tradeQuickView === "WIN" ? " · Winners" : ""}</div></div>
       <div class="card kpi-card clickable-kpi accent-amber" data-kpi-jump="rows" title="Click to scroll to trade rows"><div class="kpi-label">Delta Fees + 18% GST</div><div class="kpi-value">${fmtInr(fees)}</div><div class="kpi-sub">${isShadowMode ? "Simulated shadow charges" : "All-in realized charges"}</div></div>
       <div class="card kpi-card clickable-kpi" data-kpi-jump="slip" title="Click to filter Slip &gt;20bps &amp; view trade rows"><div class="kpi-label">Avg L2 Slippage</div><div class="kpi-value">${avgSlip} bps</div><div class="kpi-sub">${esc(state.tradeDayFilter ? "Day: " + state.tradeDayFilter : (state.tradeStrategy !== "ALL" ? state.tradeStrategy : state.tradeUnderlying !== "ALL" ? state.tradeUnderlying : (state.tradeQuickView || `${rangeLabel} · ${state.tradeType === "ALL" ? "All types" : state.tradeType}`)))}</div></div>
     `;
 
-    // 2-Step Clean Drill-Down: Step 1 Instruments (reactive to active range/group/type) -> Step 2 Strategies -> Step 3 Trades
+    // 2-Step Clean Drill-Down: Step 1 Instruments -> Step 2 Strategies -> Step 3 Trades (canonical backend maps)
     const allStrats = snap.strategies || [];
     const rawByUnd = (snap.attribution && snap.attribution.by_underlying) || [];
-    const undStatsMap = {};
-    const stratStatsMap = {};
-    matrixFilteredPaper.forEach((t) => {
-      const u = String(t.underlying || "").toUpperCase();
-      const sid = String(t.strategy_id || "");
-      const np = Number(t.net_pnl || 0);
-      if (u) {
-        const ur = undStatsMap[u] || { trades: 0, wins: 0, net_pnl: 0 };
-        ur.trades += 1;
-        ur.net_pnl += np;
-        if (np > 0) ur.wins += 1;
-        undStatsMap[u] = ur;
-      }
-      if (sid) {
-        const sr = stratStatsMap[sid] || { trades: 0, wins: 0, net_pnl: 0 };
-        sr.trades += 1;
-        sr.net_pnl += np;
-        if (np > 0) sr.wins += 1;
-        stratStatsMap[sid] = sr;
-      }
-    });
+    const undStatsMap = sum.by_underlying || Object.fromEntries(rawByUnd.map((r) => [r.underlying, r]));
+    const stratStatsMap = sum.by_strategy || Object.fromEntries(((snap.attribution && snap.attribution.by_strategy) || []).map((r) => [r.strategy_id, r]));
 
     const visibleUnds = rawByUnd.filter((u) => state.tradeGroup === "ALL" || u.group === state.tradeGroup);
     const activeStratObj = state.tradeStrategy !== "ALL" ? allStrats.find((s) => s.strategy_id === state.tradeStrategy) : null;
@@ -1741,8 +1710,8 @@
       const uStat = undStatsMap[u.underlying] || { trades: 0, wins: 0, net_pnl: 0 };
       const totT = Number(uStat.trades || 0);
       const w = Number(uStat.wins || 0);
-      const l = Math.max(0, totT - w);
-      const wrPct = totT ? Math.round((w / totT) * 100) : 0;
+      const l = Number(uStat.losses ?? Math.max(0, totT - w));
+      const wrPct = Number(uStat.win_rate_pct ?? 0);
       const pnlVal = Number(uStat.net_pnl || 0);
       const isActive = drillUnd === u.underlying;
       const toneCls = pnlVal > 0 ? "pnl-pos" : pnlVal < 0 ? "pnl-neg" : "";
@@ -1963,7 +1932,7 @@
     const mirror = snap.mirror || {};
     const risk = snap.risk || {};
     const bal = Number(mirror.wallet_balance_inr || 0);
-    const pool = Number(risk.rolling_capital || 50000);
+    const pool = Number(risk.rolling_capital || 0);
 
     const paperOnly = Boolean(mirror.paper_only);
     $("mirrorStatusPill").textContent = paperOnly
@@ -1995,7 +1964,7 @@
     }
     $("deltaUsableCap").textContent = fmtInr(bal * 0.95);
     $("deltaDailySl").textContent = fmtInr(bal * 0.10);
-    $("deltaScaleRatio").textContent = bal > 0 ? `${(bal / Math.max(1, pool)).toFixed(2)}x` : "—";
+    $("deltaScaleRatio").textContent = mirror.scale_ratio_label || "—";
 
     const openPos = mirror.open_positions || [];
     $("deltaOpenPill").textContent = `${openPos.length} open`;
@@ -2051,8 +2020,7 @@
     const byUnd = gf.by_underlying || [];
     $("gateIndexGrid").innerHTML = byUnd
       .map((u) => {
-        const tot = Math.max(1, u.total);
-        const passPct = u.total ? Math.round((u.passed / tot) * 100) : 0;
+        const passPct = Number(u.pass_pct ?? 0);
         const blkPct = u.total ? 100 - passPct : 0;
         return `
           <div class="gate-idx-card ${u.choked ? "choked" : ""}">
@@ -2070,12 +2038,11 @@
       .join("");
 
     const reasons = gf.by_reason || [];
-    const maxR = Math.max(1, ...reasons.map((r) => Number(r.count || 0)));
     $("gateReasonsBars").innerHTML = reasons.length
       ? reasons
           .slice(0, 8)
           .map((r) => {
-            const pct = Math.round((r.count / maxR) * 100);
+            const pct = Number(r.bar_pct ?? 0);
             return `<div class="attr-row">
               <div class="attr-row-head"><span>${esc(r.reason)}</span><strong>${r.count} (${r.share_pct}%)</strong></div>
               <div class="attr-track"><div class="attr-fill neg-bg" style="width:${pct}%"></div></div>
@@ -2161,22 +2128,8 @@
   function renderAnalyticsTab(snap) {
     renderPaperResearch(snap);
     const attr = snap.attribution || {};
-    const diagRows = [...(attr.instrument_diagnostics || [])];
-    const statusOrder = { HARMING: 0, WORKING: 1, WATCH: 2, BLOCKED: 3, IDLE_WEEKEND: 4, IDLE: 5 };
-    diagRows.sort((a, b) => {
-      const oa = statusOrder[a.status] != null ? statusOrder[a.status] : 9;
-      const ob = statusOrder[b.status] != null ? statusOrder[b.status] : 9;
-      if (oa !== ob) return oa - ob;
-      return Math.abs(Number(b.net_pnl || 0)) - Math.abs(Number(a.net_pnl || 0));
-    });
-    const counts = { WORKING: 0, HARMING: 0, WATCH: 0, BLOCKED: 0, IDLE: 0 };
-    diagRows.forEach((d) => {
-      if (d.status === "WORKING") counts.WORKING += 1;
-      else if (d.status === "HARMING") counts.HARMING += 1;
-      else if (d.status === "WATCH") counts.WATCH += 1;
-      else if (d.status === "BLOCKED") counts.BLOCKED += 1;
-      else counts.IDLE += 1;
-    });
+    const diagRows = attr.instrument_diagnostics || [];
+    const counts = attr.diagnostics_summary_counts || { WORKING: 0, HARMING: 0, WATCH: 0, BLOCKED: 0, IDLE: 0 };
     if ($("instDiagSummaryPills")) {
       $("instDiagSummaryPills").innerHTML = `
         <span class="pill pill-green">Working: ${counts.WORKING}</span>
@@ -2261,7 +2214,7 @@
           <div class="cal-tile" data-cal-day="${esc(c.date)}">
             <div class="cal-date">${esc(c.date.slice(5))}</div>
             <div class="cal-pnl ${pnlCls(c.net_pnl)}">${fmtInr(c.net_pnl, true)}</div>
-            <div class="cal-meta">${c.trades}t · ${c.trades ? Math.round((c.wins / c.trades) * 100) : 0}%W</div>
+            <div class="cal-meta">${c.trades}t · ${Number(c.win_rate_pct ?? 0)}%W</div>
           </div>`
           )
           .join("")
@@ -2321,48 +2274,35 @@
 
 
 
-    // Enriched Edge Explorer (with instrument filter across ALL dimensions + Share %, PF, Expectancy, Avg Slip)
+    // Enriched Edge Explorer (canonical SQLite-backed /api/analytics/edge, zero client math)
     let rows = attr[state.edgeDim] || [];
     if (state.edgeInstrument !== "ALL") {
       if (state.edgeDim === "by_strategy") {
         rows = rows.filter((r) => r.underlying === state.edgeInstrument);
       } else {
-        const sub = (snap.trades || []).filter((t) => String(t.underlying || "").toUpperCase() === state.edgeInstrument);
-        const bucketMap = {};
-        sub.forEach((t) => {
-          const key = state.edgeDim === "by_type"
-            ? (t.instrument_type || "FUTURES")
-            : state.edgeDim === "by_exit"
-              ? (t.exit_reason || "OTHER")
-              : `${String(new Date(Number(t.closed_ts_ms || 0)).getUTCHours()).padStart(2, "0")}:00 UTC`;
-          const b = bucketMap[key] || { key, trades: 0, wins: 0, net_pnl: 0, gw: 0, gl: 0, slip_sum: 0 };
-          b.trades += 1;
-          const np = Number(t.net_pnl || 0);
-          b.net_pnl += np;
-          b.slip_sum += Number(t.slippage_bps || 0);
-          if (np > 0) { b.wins += 1; b.gw += np; } else { b.gl += Math.abs(np); }
-          bucketMap[key] = b;
-        });
-        const tot = Math.max(1, sub.length);
-        rows = Object.values(bucketMap)
-          .sort((a, b) => Math.abs(b.net_pnl) - Math.abs(a.net_pnl))
-          .map((b) => ({
-            [state.edgeDim === "by_type" ? "instrument_type" : state.edgeDim === "by_exit" ? "reason" : "hour"]: b.key,
-            trades: b.trades,
-            share_pct: (100 * b.trades) / tot,
-            wins: b.wins,
-            profit_factor: b.gl > 0 ? b.gw / b.gl : (b.gw > 0 ? 99 : 0),
-            expectancy: b.net_pnl / Math.max(1, b.trades),
-            avg_slip_bps: b.slip_sum / Math.max(1, b.trades),
-            net_pnl: b.net_pnl,
-          }));
+        const edgeKey = `${state.edgeDim}|${state.edgeInstrument}|${snap.kpis?.total_trades_all_time ?? 0}`;
+        if (state.edgeCacheKey !== edgeKey && !state.edgeLoading) {
+          state.edgeCacheKey = edgeKey;
+          state.edgeLoading = true;
+          fetch(`/api/analytics/edge?dim=${encodeURIComponent(state.edgeDim)}&underlying=${encodeURIComponent(state.edgeInstrument)}`, { cache: "no-store" })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              state.edgeLoading = false;
+              if (data && Array.isArray(data.rows)) {
+                state.edgeRows = data.rows;
+                if (state.latest) renderAnalyticsTab(state.latest);
+              }
+            })
+            .catch(() => { state.edgeLoading = false; });
+        }
+        rows = state.edgeRows || [];
       }
     }
     $("edgeBody").innerHTML = rows.length
       ? rows
           .map((r) => {
             const lbl = r.strategy_id || r.instrument_type || r.reason || r.hour || "—";
-            const wr = r.trades ? ((r.wins / r.trades) * 100).toFixed(1) : "0.0";
+            const wr = Number(r.win_rate_pct ?? (r.trades ? (r.wins / r.trades) * 100 : 0)).toFixed(1);
             return `<tr>
               <td><strong>${esc(lbl)}</strong></td>
               <td class="num">${r.trades}</td>
@@ -2468,8 +2408,13 @@
 
 
   function render(snap) {
+    if (Array.isArray(snap && snap.rwa_underlyings) && snap.rwa_underlyings.length) {
+      RWA_SET.clear();
+      snap.rwa_underlyings.forEach((u) => RWA_SET.add(String(u).toUpperCase()));
+    }
     state.latest = snap;
     checkChimeTriggers(snap);
+    if (document.hidden) return;
     renderTopbar(snap);
     if (state.activeTab === "live") renderLiveTab(snap);
     else if (state.activeTab === "trades") renderTradesTab(snap);
@@ -2508,7 +2453,7 @@
           }
           showToast("Connection interrupted. Checking restart status...");
         }
-        const deadline = Date.now() + 30000;
+        const deadline = Date.now() + 45000;
         const pollReconnect = async () => {
           try {
             const r = await fetch("/api/boot", { cache: "no-store", signal: AbortSignal.timeout(3000) });
@@ -2523,7 +2468,7 @@
           if (Date.now() < deadline) setTimeout(pollReconnect, 800);
           else {
             restartPending = false;
-            showToast("Restart unconfirmed after 30s. Check the desk logs.");
+            showToast("Restart unconfirmed after 45s. Check the desk logs.");
           }
         };
         setTimeout(pollReconnect, 1500);
@@ -2712,32 +2657,68 @@
       });
     });
 
-    // Per-instrument Pause/Resume + clickable strategy toggle pills on 11 Instrument Lane Cards
-    $("laneCardsGrid").addEventListener("click", async (e) => {
+    // Per-instrument Pause/Resume + clickable strategy toggle pills on 11 Instrument Lane Cards (gated via openSafetyModal)
+    $("laneCardsGrid").addEventListener("click", (e) => {
       const pauseBtn = e.target.closest("[data-pause-und]");
       if (pauseBtn) {
+        if (pauseBtn.disabled) return;
         const u = pauseBtn.getAttribute("data-pause-und");
-        try {
-          const r = await apiPost(`/api/instrument/${encodeURIComponent(u)}/pause`, {});
-          showToast(`${u}: ${r.paused ? "PAUSED (new entries blocked)" : "RESUMED"}`);
-          const snap = await fetch("/api/state").then((x) => x.json()).catch(() => null);
-          if (snap) render(snap);
-        } catch (err) {
-          showToast(`Pause error: ${err.message}`);
-        }
+        const pausedSet = new Set((state.latest?.risk?.paused_underlyings) || []);
+        const isPaused = pausedSet.has(u);
+        const openOnU = (state.latest?.positions || []).filter((p) => p.underlying === u).length;
+        openSafetyModal({
+          badge: isPaused ? "Resume Instrument" : "Pause Instrument",
+          title: `${isPaused ? "Resume" : "Pause"} ${u} Entries?`,
+          sub: isPaused
+            ? `Re-enables automated new entries on ${u} immediately.`
+            : `Blocks new entries on ${u}. Existing open positions remain managed by their exit plans.`,
+          facts: [
+            { label: "Instrument", value: u },
+            { label: "Open Positions", value: String(openOnU) },
+          ],
+          confirmText: isPaused ? `Resume ${u}` : `Pause ${u}`,
+          onConfirm: async () => {
+            pauseBtn.disabled = true;
+            try {
+              const r = await apiPost(`/api/instrument/${encodeURIComponent(u)}/pause`, {});
+              showToast(`${u}: ${r.paused ? "PAUSED (new entries blocked)" : "RESUMED"}`);
+            } finally {
+              pauseBtn.disabled = false;
+            }
+          },
+        });
         return;
       }
       const pill = e.target.closest("[data-toggle-strat]");
       if (pill) {
+        if (pill.disabled) return;
         const sid = pill.getAttribute("data-toggle-strat");
-        try {
-          const r = await apiPost(`/api/strategies/${encodeURIComponent(sid)}/toggle`, {});
-          showToast(`${sid}: ${r.enabled ? "ENABLED" : "DISABLED"}`);
-          const snap = await fetch("/api/state").then((x) => x.json()).catch(() => null);
-          if (snap) render(snap);
-        } catch (err) {
-          showToast(`Toggle blocked: ${err.message}`);
-        }
+        const stratObj = (state.latest?.strategies || []).find((s) => s.strategy_id === sid);
+        const currentlyEnabled = stratObj ? Boolean(stratObj.enabled) : true;
+        const openOnS = (state.latest?.positions || []).filter((p) => p.strategy_id === sid).length;
+        const stratStats = ((state.latest?.attribution?.by_strategy) || []).find((r) => r.strategy_id === sid);
+        const sampleN = Number(stratStats?.trades || 0);
+        const sampleWarn = sampleN < 30 ? `Low sample size (${sampleN} < 30 trades) — avoid reactive overfitting.` : `${sampleN} closed trades recorded.`;
+        openSafetyModal({
+          badge: currentlyEnabled ? "Disable Cartridge" : "Enable Cartridge",
+          title: `${currentlyEnabled ? "Disable" : "Enable"} ${sid}?`,
+          sub: `Writes enabled=${!currentlyEnabled} to ${sid}.toml (with snapshot backup) and reconciles plugins. ${sampleWarn}`,
+          facts: [
+            { label: "Strategy", value: sid },
+            { label: "Open Positions", value: String(openOnS) },
+            { label: "Closed Sample", value: `${sampleN} trades` },
+          ],
+          confirmText: currentlyEnabled ? "Disable Strategy" : "Enable Strategy",
+          onConfirm: async () => {
+            pill.disabled = true;
+            try {
+              const r = await apiPost(`/api/strategies/${encodeURIComponent(sid)}/toggle`, {});
+              showToast(`${sid}: ${r.enabled ? "ENABLED" : "DISABLED"}`);
+            } finally {
+              pill.disabled = false;
+            }
+          },
+        });
         return;
       }
       const laneCard = e.target.closest(".lane-card[data-und]");
@@ -2990,10 +2971,17 @@
 
     // Mirror controls
     $("btnSyncDeltaFunds").addEventListener("click", async () => {
+      const btn = $("btnSyncDeltaFunds");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const r = await apiPost("/api/mirror/sync-wallet", {});
         showToast(r.error ? `Sync: ${r.error}` : `Wallet synced: ${fmtInr(r.wallet_balance_inr)}`);
-      } catch (err) { showToast(`Error: ${err.message}`); }
+      } catch (err) {
+        showToast(`Error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
     });
     $("btnToggleDeltaMirror").addEventListener("click", () => {
       const paused = Boolean(!state.latest || !state.latest.mirror || state.latest.mirror.paused);
@@ -3066,13 +3054,16 @@
 
     // Analytics / Settings: Reconcile Plugins & Desk Logs
     on("btnReconcilePlugins", "click", async () => {
+      const btn = $("btnReconcilePlugins");
+      if (btn && btn.disabled) return;
+      if (btn) btn.disabled = true;
       try {
         const r = await apiPost("/api/plugins/reconcile", {});
         showToast(`Reconciled: ${(r.loaded || []).length} loaded · ${(r.reloaded || []).length} reloaded`);
-        const snap = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(8000) }).then((x) => x.json()).catch(() => null);
-        if (snap) render(snap);
       } catch (err) {
         showToast(`Reconcile error: ${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
     on("btnRefreshLogs", "click", async () => {
@@ -3111,7 +3102,10 @@
 
     const acceptSnapshot = (snap) => {
       if (!snap || !snap.ts_ms || Date.now() - snap.ts_ms > 15000) return false;
-      if (state.latest?.boot_id === snap.boot_id && state.latest?.ts_ms > snap.ts_ms) return false;
+      if (state.latest?.boot_id === snap.boot_id) {
+        if (snap.snapshot_seq != null && state.latest?.snapshot_seq != null && snap.snapshot_seq < state.latest.snapshot_seq) return false;
+        if (state.latest?.ts_ms > snap.ts_ms) return false;
+      }
       render(snap);
       return true;
     };
@@ -3126,7 +3120,13 @@
     let reconnectTimer = null;
     let lastStreamMs = Date.now();
 
+    const disconnectStream = () => {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      if (es) { try { es.close(); } catch (_e) {} es = null; }
+    };
     const connectStream = () => {
+      if (document.hidden) return;
       reconnectTimer = null;
       if (es) { try { es.close(); } catch (_e) {} }
       es = new EventSource("/api/stream");
@@ -3140,6 +3140,7 @@
       es.onerror = () => {
         try { es.close(); } catch (_e) {}
         es = null;
+        if (document.hidden) return;
         if (Date.now() - lastStreamMs >= 8000) {
           showFeedPopup("Desk Stream Disconnected", "Lost connection to live backend stream. Trying to reconnect...");
         }
@@ -3148,12 +3149,22 @@
         backoffMs = Math.min(8000, Math.round(backoffMs * 1.6));
       };
     };
-    connectStream();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        disconnectStream();
+      } else {
+        lastStreamMs = Date.now();
+        connectStream();
+        pullState().catch(() => null);
+      }
+    });
+    if (!document.hidden) connectStream();
 
-    // Resilient fallback poll if SSE stalls for > 10s
+    // Resilient fallback poll if SSE stalls for > 10s (paused when tab is hidden)
     setInterval(async () => {
+      if (document.hidden) return;
       if (Date.now() - lastStreamMs > 10000) {
-        if (!reconnectTimer && es) connectStream();
+        if (!reconnectTimer && !es) connectStream();
         const snap = await pullState().catch(err => { console.error("Desk recovery failed", err); return null; });
         if (!snap) {
           showFeedPopup("Desk Stream Unreachable", "Live feed and backend status updates stopped responding.");

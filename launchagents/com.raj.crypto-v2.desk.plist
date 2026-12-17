@@ -15,8 +15,25 @@
   <true/>
   <key>KeepAlive</key>
   <true/>
-  <key>ThrottleInterval</key>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>LowPriorityBackgroundIO</key>
+  <true/>
+  <key>Nice</key>
   <integer>10</integer>
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CRYPTO_DESK_LAUNCHAGENT</key>
+    <string>1</string>
+    <key>DASHBOARD_SSE_INTERVAL_SEC</key>
+    <string>3</string>
+    <key>OMP_NUM_THREADS</key>
+    <string>1</string>
+  </dict>
   <key>StandardOutPath</key>
   <string>/Users/raj/Desktop/Crypto/logs/com.raj.crypto-v2.desk.out.log</string>
   <key>StandardErrorPath</key>

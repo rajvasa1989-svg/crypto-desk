@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from strategy.staged_trade_manager import _MEAN_REVERSION_VETO_SET
+
 DEFAULT_ANTI_WHIPSAW_COOLDOWN_MS = 15 * 60 * 1000
 
 _STOP_EXIT_REASONS = frozenset(
@@ -62,24 +64,15 @@ class ArbitrationResult:
     rejected: list[ArbitrationRejection] = field(default_factory=list)
 
 
+_MEAN_REVERSION_TOKENS = (*_MEAN_REVERSION_VETO_SET, "mean_rev")
+
+
 def classify_archetype_family(archetype: str) -> str:
     """Classify a strategy archetype or ID into a mutually exclusive thesis family."""
     key = (archetype or "").strip().lower()
     if "iron_condor" in key or "condor" in key or "short_vol" in key:
         return "SHORT_VOL"
-    if any(
-        tok in key
-        for tok in (
-            "vwap_reversion",
-            "fakeout_trap",
-            "funding_clv",
-            "squeeze_funding_clv",
-            "climax_spike_fade",
-            "basis_snapback",
-            "liq_flush_springboard",
-            "mean_rev",
-        )
-    ):
+    if any(tok in key for tok in _MEAN_REVERSION_TOKENS):
         return "MEAN_REVERSION"
     return "DIRECTIONAL_TREND"
 

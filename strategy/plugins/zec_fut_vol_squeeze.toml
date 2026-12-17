@@ -1,7 +1,7 @@
 strategy_id = "zec_fut_vol_squeeze"
 underlying = "ZEC"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesVolatilitySqueezeStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

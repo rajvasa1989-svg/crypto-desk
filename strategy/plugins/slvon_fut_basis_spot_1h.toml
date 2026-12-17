@@ -1,7 +1,7 @@
 strategy_id = "slvon_fut_basis_spot_1h"
 underlying = "SLVON"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesBasisSpotFadeStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

@@ -1,7 +1,7 @@
 strategy_id = "xaut_fut_trend_breakout"
 underlying = "XAUT"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesTrendBreakoutStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

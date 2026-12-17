@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-
-logger = logging.getLogger(__name__)
-_PARQUET_IO_LOCK = threading.Lock()
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from core.models import BookSnapshot, Candle, Tick
+
+logger = logging.getLogger(__name__)
+_PARQUET_IO_LOCK = threading.Lock()
+_FLUSH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parquet-flush")
 
 SNAPSHOT_SCHEMA = pa.schema(
     [
@@ -116,7 +119,7 @@ class MarketDataRecorder:
         self,
         base_dir: Path,
         *,
-        min_snap_interval_ms: int = 15_000,
+        min_snap_interval_ms: int = 60_000,
         batch_size: int = 120,
         auto_flush: bool = True,
     ) -> None:
@@ -226,7 +229,7 @@ class MarketDataRecorder:
             self._snap_buf.append((_utc_day(tick.ts_ms), row))
             need_flush = self.auto_flush and len(self._snap_buf) >= self.batch_size
         if need_flush:
-            self.flush()
+            self._schedule_flush()
 
     def record_candle(self, candle: Candle) -> None:
         row = {
@@ -244,7 +247,16 @@ class MarketDataRecorder:
             self._candle_buf.append((_utc_day(candle.ts_ms), row))
             need_flush = self.auto_flush and len(self._candle_buf) >= 24
         if need_flush:
+            self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        """Offload Parquet flush off the asyncio event loop when a loop is running."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
             self.flush()
+            return
+        _FLUSH_EXECUTOR.submit(self.flush)
 
     def flush(self) -> int:
         with self._lock:

@@ -1,7 +1,7 @@
 strategy_id = "btc_fut_trend_breakout_sh_v1"
 underlying = "BTC"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesTrendBreakoutStrategy"
 enabled = true
 lifecycle_state = "SHADOW"
 parent_strategy_id = "btc_fut_trend_breakout"

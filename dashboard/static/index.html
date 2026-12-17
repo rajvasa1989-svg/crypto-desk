@@ -160,9 +160,9 @@
       <div class="card cmd-filter-bar" style="padding:10px 14px">
         <div class="cmd-filter-row">
           <div id="liveGroupPills" class="seg-group">
-            <button class="seg-btn active" data-lgroup="ALL" type="button">All (11)</button>
-            <button class="seg-btn" data-lgroup="CRYPTO" type="button">Crypto (8)</button>
-            <button class="seg-btn" data-lgroup="RWA_METALS" type="button">Metals &amp; RWA (3)</button>
+            <button id="btnLgroupAll" class="seg-btn active" data-lgroup="ALL" type="button">All (11)</button>
+            <button id="btnLgroupCrypto" class="seg-btn" data-lgroup="CRYPTO" type="button">Crypto (8)</button>
+            <button id="btnLgroupRwa" class="seg-btn" data-lgroup="RWA_METALS" type="button">Metals &amp; RWA (3)</button>
           </div>
           <div id="liveTypePills" class="seg-group">
             <button id="btnLtypeAll" class="seg-btn active" data-ltype="ALL" type="button">All Paper (11)</button>
@@ -261,9 +261,9 @@
             <button class="seg-btn" data-range="30D" type="button">30D</button>
           </div>
           <div id="tradeGroupPills" class="seg-group">
-            <button class="seg-btn active" data-tgroup="ALL" type="button">All (11)</button>
-            <button class="seg-btn" data-tgroup="CRYPTO" type="button">Crypto (8)</button>
-            <button class="seg-btn" data-tgroup="RWA_METALS" type="button">Metals &amp; RWA (3)</button>
+            <button id="btnTgroupAll" class="seg-btn active" data-tgroup="ALL" type="button">All (11)</button>
+            <button id="btnTgroupCrypto" class="seg-btn" data-tgroup="CRYPTO" type="button">Crypto (8)</button>
+            <button id="btnTgroupRwa" class="seg-btn" data-tgroup="RWA_METALS" type="button">Metals &amp; RWA (3)</button>
           </div>
           <div id="tradeTypePills" class="seg-group">
             <button class="seg-btn active" data-ttype="ALL" type="button">All</button>
@@ -307,7 +307,7 @@
           </div>
           <div id="tradeBookModePills" class="seg-group">
             <button class="seg-btn active" data-book="PAPER" type="button">Paper Trades</button>
-            <button class="seg-btn" data-book="SHADOW" type="button">Shadow (35S)</button>
+            <button id="btnBookShadow" class="seg-btn" data-book="SHADOW" type="button">Shadow</button>
           </div>
         </div>
         <div id="shadowOpenStrip" class="shadow-open-strip hidden"></div>

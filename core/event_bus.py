@@ -3,27 +3,14 @@
 from __future__ import annotations
 
 import inspect
-from collections import defaultdict
+import logging
+from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import Any
 
 import msgspec
 
-
-class EventTopic:
-    """Canonical event topics emitted across engine layers."""
-
-    TICK = "TICK"
-    CANDLE = "CANDLE"
-    BOOK = "BOOK"
-    SIGNAL = "SIGNAL"
-    RISK_DECISION = "RISK_DECISION"
-    POSITION_OPENED = "POSITION_OPENED"
-    POSITION_CLOSED = "POSITION_CLOSED"
-    PLUGIN_RECONCILED = "PLUGIN_RECONCILED"
-    SUBSCRIPTION_DIFF = "SUBSCRIPTION_DIFF"
-    DRIFT_ALERT = "DRIFT_ALERT"
-    SEBI_GUARD = "SEBI_GUARD"
+logger = logging.getLogger(__name__)
 
 
 class BusEvent(msgspec.Struct, frozen=True):
@@ -34,16 +21,16 @@ class BusEvent(msgspec.Struct, frozen=True):
     ts_ms: int = 0
 
 
-EventHandler = Callable[[BusEvent], Any]
+EventHandler = Callable[[Any], Any]
 
 
 class EventBus:
     """Zero-dependency typed pub/sub bus with strict handler fault isolation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_errors: int = 500) -> None:
         self._subscribers: dict[str, list[EventHandler]] = defaultdict(list)
         self._counts: dict[str, int] = defaultdict(int)
-        self.handler_errors: list[tuple[str, str]] = []
+        self.handler_errors: deque[tuple[str, str]] = deque(maxlen=max(1, int(max_errors)))
 
     def subscribe(self, topic: str, handler: EventHandler) -> Callable[[], None]:
         """Register a handler for `topic` (or '*' for all topics); returns an unsubscribe fn."""
@@ -67,6 +54,7 @@ class EventBus:
                 handler(event)
                 delivered += 1
             except Exception as exc:
+                logger.exception("EventBus sync handler failed on topic=%s", topic)
                 self.handler_errors.append((topic, str(exc)))
         return delivered
 
@@ -82,6 +70,7 @@ class EventBus:
                     await res
                 delivered += 1
             except Exception as exc:
+                logger.exception("EventBus async handler failed on topic=%s", topic)
                 self.handler_errors.append((topic, str(exc)))
         return delivered
 

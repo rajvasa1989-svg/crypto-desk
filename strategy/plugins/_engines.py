@@ -16,6 +16,7 @@ import math
 import uuid
 from collections import deque
 from datetime import UTC, datetime
+from typing import Any, ClassVar
 
 from core.models import BookSnapshot, Candle, ExitPlan, Signal, Tick
 from strategy.base import BaseStrategy
@@ -108,6 +109,8 @@ SYMBOL_L2_LIQUIDITY_GATES: dict[str, tuple[float, int]] = {
 class _BaseCryptoCartridge(BaseStrategy):
     """Shared state, cooldown, volatility-adaptive ExitPlan, and L2 spread/depth guard for all Crypto/RWA cartridges."""
 
+    DEFAULT_EXIT_PLAN: ClassVar[ExitPlan | None] = None
+
     @staticmethod
     def _build_symbol_atr_exit_plan(underlying: str, timeframe_sec: int, instrument_type: str) -> ExitPlan:
         """Derive a per-symbol ATR/excursion ExitPlan with zero shared hardcoded futures targets."""
@@ -182,9 +185,10 @@ class _BaseCryptoCartridge(BaseStrategy):
         self.order_type = str(order_type or "TAKER").upper().strip()
         self.size_mult = max(0.1, min(2.0, float(size_mult))) if size_mult else 1.0
         self.btc_gate = str(btc_gate or "AUTO").upper().strip()
+        self.exit_plan: ExitPlan
         if exit_plan is not None:
             self.exit_plan = exit_plan
-        elif hasattr(self, "DEFAULT_EXIT_PLAN") and self.instrument_type == "OPTIONS":
+        elif self.DEFAULT_EXIT_PLAN is not None and self.instrument_type == "OPTIONS":
             self.exit_plan = self.DEFAULT_EXIT_PLAN
         else:
             self.exit_plan = self._build_symbol_atr_exit_plan(
@@ -231,7 +235,7 @@ class _BaseCryptoCartridge(BaseStrategy):
             self._last_mark_price, self._last_spot_price, self._last_oi, self._last_funding_rate = saved
             self._warming = False
 
-    def scanner_status(self, now_ts_ms: int | None = None) -> dict[str, str | int | bool]:
+    def scanner_status(self, now_ts_ms: int | None = None) -> dict[str, str | int | float | bool]:
         """Return compact live scanner readiness for dashboard visibility."""
         ts = now_ts_ms or (self._candles[-1].ts_ms if self._candles else 0)
         sess_ok = self._session_ok(ts) if ts > 0 else True
@@ -328,32 +332,34 @@ class _BaseCryptoCartridge(BaseStrategy):
 
     @staticmethod
     def _volume_surge_ok(candles: deque[Candle], min_vol_mult: float) -> bool:
-        """Confirm relative bar volume surge when exchange/historical volume is populated."""
-        if min_vol_mult <= 0.0 or len(candles) < 12:
+        """Confirm relative bar volume surge; fail closed when volume data is missing."""
+        if min_vol_mult <= 0.0:
             return True
+        if len(candles) < 12:
+            return False
         cur = candles[-1]
         if cur.volume <= 0:
-            return True  # Degrade cleanly when live v2/ticker emits a quiet zero-delta minute bar
+            return False
         hist = list(candles)[-21:-1]
         nonzero = [c.volume for c in hist if c.volume > 0]
         if len(nonzero) < 5:
-            return True
+            return False
         avg_v = sum(nonzero) / float(len(nonzero))
-        return avg_v <= 0.0 or cur.volume >= min_vol_mult * avg_v
+        return avg_v > 0.0 and cur.volume >= min_vol_mult * avg_v
 
     def _spread_ok(self, key: str) -> bool:
         cap = self.exit_plan.max_spread_bps
         if cap is None:
             return True
         cur = self._last_spread_bps.get(key)
-        return cur is None or cur <= cap
+        return cur is not None and cur <= cap
 
     def _depth_ok(self, key: str) -> bool:
         floor = self.exit_plan.min_top_book_qty
         if floor is None or floor <= 0:
             return True
         cur = self._last_top_book_qty.get(key)
-        return cur is None or cur >= floor
+        return cur is not None and cur >= floor
 
     def _session_ok(self, ts_ms: int) -> bool:
         """Check per-strategy UTC trading window and weekend filter."""
@@ -515,9 +521,9 @@ class FuturesTrendBreakoutStrategy(_BaseCryptoCartridge):
         min_vol_mult: float = 0.0,
         min_body_atr: float = 0.0,
         max_opposing_obi: float = 0.45,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.fast_ema = int(fast_ema)
         self.slow_ema = int(slow_ema)
         self.breakout_lookback = int(breakout_lookback)
@@ -613,9 +619,9 @@ class FuturesVWAPMeanReversionStrategy(_BaseCryptoCartridge):
         rsi_overbought: float = 68.0,
         require_reversal_bar: int = 1,
         max_ema_gap_pct: float = 0.0,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.vwap_lookback = int(vwap_lookback)
         self.zscore_entry = float(zscore_entry)
         self.rsi_period = int(rsi_period)
@@ -698,9 +704,9 @@ class FuturesVolatilitySqueezeStrategy(_BaseCryptoCartridge):
         squeeze_expiry_bars: int = 8,
         min_vol_mult: float = 0.0,
         max_opposing_obi: float = 0.45,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.bb_period = int(bb_period)
         self.squeeze_bw_max = float(squeeze_bw_max)
         self.squeeze_quantile = float(squeeze_quantile)
@@ -793,9 +799,9 @@ class OptionsDirectionalMomentumStrategy(_BaseCryptoCartridge):
         slow_ema: int = 21,
         impulse_atr_mult: float = 0.85,
         max_impulse_atr_mult: float = 2.2,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.fast_ema = int(fast_ema)
         self.slow_ema = int(slow_ema)
         self.impulse_atr_mult = float(impulse_atr_mult)
@@ -874,9 +880,9 @@ class OptionsSqueezeBreakoutStrategy(_BaseCryptoCartridge):
         min_vol_mult: float = 0.0,
         min_body_atr: float = 0.0,
         max_opposing_obi: float = 0.45,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.bb_period = int(bb_period)
         self.squeeze_bw_max = float(squeeze_bw_max)
         self.band_mult = float(band_mult)
@@ -968,9 +974,9 @@ class FuturesTrendPullbackStrategy(_BaseCryptoCartridge):
         rsi_buy_max: float = 48.0,
         rsi_sell_min: float = 52.0,
         min_atr_pct: float = 0.0012,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.fast_ema = int(fast_ema)
         self.slow_ema = int(slow_ema)
         self.trend_ema = int(trend_ema)
@@ -1048,9 +1054,9 @@ class OptionsTrendBreakoutStrategy(_BaseCryptoCartridge):
         min_body_atr: float = 0.45,
         min_vol_mult: float = 1.25,
         max_opposing_obi: float = 0.45,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.fast_ema = int(fast_ema)
         self.slow_ema = int(slow_ema)
         self.breakout_lookback = int(breakout_lookback)
@@ -1142,9 +1148,9 @@ class FuturesInsideBarBreakoutStrategy(_BaseCryptoCartridge):
         min_vol_mult: float = 1.15,
         min_mother_atr: float = 0.50,
         max_opposing_obi: float = 0.45,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.min_vol_mult = float(min_vol_mult)
         self.min_mother_atr = float(min_mother_atr)
         self.max_opposing_obi = float(max_opposing_obi)
@@ -1220,9 +1226,9 @@ class FuturesFakeoutTrapStrategy(_BaseCryptoCartridge):
         channel_lookback: int = 20,
         min_sweep_atr: float = 0.15,
         max_opposing_obi: float = 0.50,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.channel_lookback = max(5, int(channel_lookback))
         self.min_sweep_atr = float(min_sweep_atr)
         self.max_opposing_obi = float(max_opposing_obi)
@@ -1295,9 +1301,9 @@ class FuturesBasisSpotFadeStrategy(_BaseCryptoCartridge):
         zscore_entry: float = 1.75,
         min_abs_basis_bps: float = 8.0,
         require_reversal_bar: int = 1,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.basis_lookback = max(12, int(basis_lookback))
         self.zscore_entry = float(zscore_entry)
         self.min_abs_basis_bps = float(min_abs_basis_bps)
@@ -1377,9 +1383,9 @@ class FuturesFundingCLVFadeStrategy(_BaseCryptoCartridge):
         min_abs_funding: float = 0.00020,
         clv_ema_period: int = 4,
         clv_thresh: float = 0.15,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.funding_lookback = max(12, int(funding_lookback))
         self.zscore_entry = float(zscore_entry)
         self.min_abs_funding = float(min_abs_funding)
@@ -1465,9 +1471,9 @@ class OptionsIronCondorStrategy(_BaseCryptoCartridge):
         expiry_hour_utc: int = 12,
         no_entry_before_expiry_hours: int = 2,
         min_dte_hours: float = 2.0,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.entry_mode = str(entry_mode or "HIGH_VRP_IV_GT_RV").upper().strip()
         self.min_vrp_ratio = float(min_vrp_ratio)
         self.bb_period = max(10, int(bb_period))
@@ -1519,8 +1525,8 @@ class OptionsIronCondorStrategy(_BaseCryptoCartridge):
         _, _, bw = bollinger_bandwidth(closes, self.bb_period)
         rv = self._realized_vol_annualized()
 
-        ce_px = self._fresh_option_price(self.ce_key, candle.ts_ms)
-        pe_px = self._fresh_option_price(self.pe_key, candle.ts_ms)
+        self._fresh_option_price(self.ce_key, candle.ts_ms)
+        self._fresh_option_price(self.pe_key, candle.ts_ms)
         ce_iv = self._last_option_iv.get(self.ce_key, 0.0)
         pe_iv = self._last_option_iv.get(self.pe_key, 0.0)
         live_iv = max(ce_iv, pe_iv)
@@ -1571,9 +1577,9 @@ class FuturesOIMomentumBuildStrategy(_BaseCryptoCartridge):
         min_price_chg: float = 0.010,
         min_oi_chg: float = 0.025,
         max_opposing_obi: float = 0.45,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.oi_lookback = max(2, int(oi_lookback))
         self.min_price_chg = float(min_price_chg)
         self.min_oi_chg = float(min_oi_chg)
@@ -1653,9 +1659,9 @@ class FuturesBasisCLVFadeStrategy(_BaseCryptoCartridge):
         min_abs_basis_bps: float = 5.0,
         clv_ema_period: int = 4,
         clv_thresh: float = 0.10,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.basis_lookback = max(12, int(basis_lookback))
         self.zscore_entry = float(zscore_entry)
         self.min_abs_basis_bps = float(min_abs_basis_bps)
@@ -1749,9 +1755,9 @@ class FuturesSqueezeFundingCLVStrategy(_BaseCryptoCartridge):
         squeeze_bw_max: float = 0.045,
         squeeze_expiry_bars: int = 6,
         zscore_entry: float = 0.75,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.funding_lookback = max(24, int(funding_lookback))
         self.mom_bars = max(12, int(mom_bars))
         self.clv_ema_period = max(2, int(clv_ema_period))
@@ -1842,9 +1848,9 @@ class FuturesCrossAssetMomFadeStrategy(_BaseCryptoCartridge):
         zscore_entry: float = 1.10,
         eth_key: str = "DELTA_PERP:ETHUSD",
         btc_key: str = "DELTA_PERP:BTCUSD",
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.mom_bars = max(6, int(mom_bars))
         self.z_lookback = max(24, int(z_lookback))
         self.zscore_entry = float(zscore_entry)
@@ -1937,9 +1943,9 @@ class FuturesMondayLowVolTrapStrategy(_BaseCryptoCartridge):
         vol_lookback: int = 72,
         max_vol_percentile: float = 0.25,
         min_pump_ret: float = 0.010,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.vol_lookback = max(20, int(vol_lookback))
         self.max_vol_percentile = float(max_vol_percentile)
         self.min_pump_ret = float(min_pump_ret)
@@ -2006,9 +2012,9 @@ class FuturesBasisSnapbackStrategy(_BaseCryptoCartridge):
         basis_lookback: int = 72,
         zscore_entry: float = 2.0,
         min_abs_basis_bps: float = 4.5,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.basis_lookback = max(24, int(basis_lookback))
         self.zscore_entry = float(zscore_entry)
         self.min_abs_basis_bps = float(min_abs_basis_bps)
@@ -2083,9 +2089,9 @@ class FuturesOILeverageMomentumStrategy(_BaseCryptoCartridge):
         min_ret: float = 0.020,
         min_oi_chg: float = 0.040,
         min_funding_8h: float = 0.0001,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.min_ret = float(min_ret)
         self.min_oi_chg = float(min_oi_chg)
         self.min_funding_8h = float(min_funding_8h)
@@ -2150,9 +2156,9 @@ class FuturesLiqFlushSpringboardStrategy(_BaseCryptoCartridge):
         max_ret: float = -0.020,
         max_oi_chg: float = -0.040,
         max_basis_bps: float = -10.0,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.lookback_bars = max(1, int(lookback_bars))
         self.max_ret = float(max_ret)
         self.max_oi_chg = float(max_oi_chg)
@@ -2229,9 +2235,9 @@ class FuturesClimaxSpikeFadeStrategy(_BaseCryptoCartridge):
         ret_lookback: int = 20,
         zscore_entry: float = 2.5,
         min_vol_mult: float = 3.0,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)
         self.ret_lookback = max(10, int(ret_lookback))
         self.zscore_entry = float(zscore_entry)
         self.min_vol_mult = float(min_vol_mult)

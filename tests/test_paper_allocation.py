@@ -26,7 +26,7 @@ def test_budget_and_isolation(desk, monkeypatch):
         "all_positions",
         lambda: [Mock(initial_margin_pct=0.05, maintenance_margin_pct=0.005, exit_plan=None)],
     )
-    monkeypatch.setattr(desk.risk_gate, "estimate_margin_inr", lambda **kw: 0)
+    monkeypatch.setattr(desk.risk_gate, "estimate_margin_inr", lambda **_kw: 0)
     monkeypatch.setattr(desk.risk_gate, "position_risk_at_stop_inr", lambda p: 3999)
     assert size(1, 10, sl_pct=0.008, trial=True) == (0, 0)
 

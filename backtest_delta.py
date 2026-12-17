@@ -22,7 +22,7 @@ from typing import Any
 
 import certifi
 
-from config import CRYPTO_UNDERLYINGS, SUPPORTED_UNDERLYINGS
+from config import CRYPTO_UNDERLYINGS, ROOT_DIR, SUPPORTED_UNDERLYINGS
 from core.models import Candle, ExitPlan, Signal
 from execution.paper_broker import calculate_delta_charges, compute_funding_payment_inr
 from feed.delta_resolver import DeltaProductResolver
@@ -48,7 +48,6 @@ from strategy.plugins._engines import (
 )
 from strategy.plugins._helpers import atr_value, ema_series
 
-ROOT_DIR = Path(__file__).resolve().parent
 CACHE_DIR = ROOT_DIR / "cache" / "backtest_candles"
 
 ENGINE_MAP: dict[str, type[Any]] = {

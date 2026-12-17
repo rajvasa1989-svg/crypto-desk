@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+from collections import deque
 from typing import Protocol, runtime_checkable
 
 from core.models import BookSnapshot, Candle, Signal, Tick
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -25,10 +29,22 @@ class Strategy(Protocol):
     def on_book(self, book: BookSnapshot) -> Signal | None: ...
 
 
+@runtime_checkable
+class OptionStrategy(Strategy, Protocol):
+    """Strategy with mutable ATM option contract bindings and lot size."""
+
+    ce_key: str
+    pe_key: str
+    qty: int
+
+
 class BaseStrategy:
     """Optional convenience base class with no-op hooks for plug-and-play strategies."""
 
     strategy_id: str
+    ce_key: str = ""
+    pe_key: str = ""
+    qty: int = 1
 
     def __init__(self, strategy_id: str) -> None:
         if not strategy_id.strip():
@@ -51,6 +67,7 @@ class StrategyRegistry:
     def __init__(self) -> None:
         self._strategies: dict[str, Strategy] = {}
         self._enabled: set[str] = set()
+        self.dispatch_errors: deque[tuple[str, str, str]] = deque(maxlen=500)
 
     def register(self, strategy: Strategy, *, enabled: bool = True) -> None:
         sid = strategy.strategy_id
@@ -83,7 +100,12 @@ class StrategyRegistry:
     def dispatch_tick(self, tick: Tick) -> list[Signal]:
         signals: list[Signal] = []
         for sid in sorted(self._enabled):
-            sig = self._strategies[sid].on_tick(tick)
+            try:
+                sig = self._strategies[sid].on_tick(tick)
+            except Exception as exc:
+                logger.exception("Strategy %s failed in on_tick", sid)
+                self.dispatch_errors.append((sid, "on_tick", str(exc)))
+                continue
             if sig is not None:
                 signals.append(sig)
         return signals
@@ -91,16 +113,25 @@ class StrategyRegistry:
     def warm_candle(self, candle: Candle, snapshot: Tick | None = None) -> None:
         for sid in sorted(self._enabled):
             strategy = self._strategies[sid]
-            warm = getattr(strategy, "warm_candle", None)
-            if warm:
-                warm(candle, snapshot)
-            else:
-                strategy.on_candle(candle)
+            try:
+                warm = getattr(strategy, "warm_candle", None)
+                if warm:
+                    warm(candle, snapshot)
+                else:
+                    strategy.on_candle(candle)
+            except Exception as exc:
+                logger.exception("Strategy %s failed in warm_candle", sid)
+                self.dispatch_errors.append((sid, "warm_candle", str(exc)))
 
     def dispatch_candle(self, candle: Candle) -> list[Signal]:
         signals: list[Signal] = []
         for sid in sorted(self._enabled):
-            sig = self._strategies[sid].on_candle(candle)
+            try:
+                sig = self._strategies[sid].on_candle(candle)
+            except Exception as exc:
+                logger.exception("Strategy %s failed in on_candle", sid)
+                self.dispatch_errors.append((sid, "on_candle", str(exc)))
+                continue
             if sig is not None:
                 signals.append(sig)
         return signals
@@ -108,7 +139,12 @@ class StrategyRegistry:
     def dispatch_book(self, book: BookSnapshot) -> list[Signal]:
         signals: list[Signal] = []
         for sid in sorted(self._enabled):
-            sig = self._strategies[sid].on_book(book)
+            try:
+                sig = self._strategies[sid].on_book(book)
+            except Exception as exc:
+                logger.exception("Strategy %s failed in on_book", sid)
+                self.dispatch_errors.append((sid, "on_book", str(exc)))
+                continue
             if sig is not None:
                 signals.append(sig)
         return signals

@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import time
 from collections.abc import Callable
 from typing import Any
@@ -22,30 +21,10 @@ from config import DELTA_WS_PUBLIC_URL
 from core.clock import now_ms
 from core.event_bus import EventBus
 from core.models import BookSnapshot, Tick
+from core.utils import to_finite_float as _to_float
+from core.utils import to_finite_int as _to_int
 
 logger = logging.getLogger(__name__)
-
-
-def _to_float(val: Any, default: float = 0.0) -> float:
-    if isinstance(val, bool):
-        return default
-    try:
-        out = float(val)
-        return out if math.isfinite(out) else default
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
-def _to_int(val: Any, default: int = 0) -> int:
-    if isinstance(val, bool):
-        return default
-    try:
-        out = float(val)
-        if not math.isfinite(out):
-            return default
-        return int(out)
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 
 def expand_delta_frame(frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -94,8 +73,10 @@ def parse_delta_message(
     )
 
     if msg_type == "v2/ticker":
-        quotes = msg.get("quotes") if isinstance(msg.get("quotes"), dict) else {}
-        greeks = msg.get("greeks") if isinstance(msg.get("greeks"), dict) else {}
+        raw_quotes = msg.get("quotes")
+        quotes: dict[str, Any] = raw_quotes if isinstance(raw_quotes, dict) else {}
+        raw_greeks = msg.get("greeks")
+        greeks: dict[str, Any] = raw_greeks if isinstance(raw_greeks, dict) else {}
         ltp = _to_float(msg.get("close") or msg.get("last_price") or msg.get("mark_price"))
         if ltp <= 0.0:
             return None, None
@@ -107,7 +88,8 @@ def parse_delta_message(
         funding_val = (_to_float(funding_raw) / 100.0) if (funding_raw is not None and funding_is_percent) else (
             _to_float(funding_raw) if funding_raw is not None else None
         )
-        raw_vol = msg.get("size") if msg.get("size") is not None else msg.get("volume")
+        # FIX-37: Always use cumulative rolling volume; never mix per-trade size into BarBuilder.
+        raw_vol = msg.get("volume") if msg.get("volume") is not None else 0
         raw_oi = msg.get("oi_contracts") if msg.get("oi_contracts") is not None else msg.get("oi")
         tick = Tick(
             instrument_key=instrument_key,
@@ -228,7 +210,7 @@ class DeltaFeed:
         bus: EventBus,
         ws_url: str = DELTA_WS_PUBLIC_URL,
         on_status_change: Callable[[bool, str], None] | None = None,
-        stall_timeout_sec: float = 20.0,
+        stall_timeout_sec: float = 45.0,
     ) -> None:
         self.bus = bus
         self.ws_url = ws_url
@@ -244,6 +226,10 @@ class DeltaFeed:
         self._stall_timeout_sec = max(5.0, float(stall_timeout_sec))
         self._stall_reconnects = 0
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._clock_offset_ms: float | None = None
+        self._offset_samples: list[int] = []
+        self._stale_reject_streak: int = 0
+        self._rejected_channels: set[str] = set()
 
     @property
     def connected(self) -> bool:
@@ -297,7 +283,7 @@ class DeltaFeed:
         self,
         symbols: list[str],
         *,
-        channels: tuple[str, ...] = ("ticker", "ob_l2"),
+        channels: tuple[str, ...] = ("ticker", "ob_l2", "all_trades"),
     ) -> dict[str, Any]:
         """Construct Delta WS v2 subscribe frame."""
         syms = sorted({s.upper() for s in symbols if s})[:100]
@@ -317,10 +303,99 @@ class DeltaFeed:
         # Send channels in separate chunked frames so Delta WS v2
         # never rejects an oversized/mixed channel array (e.g. "Invalid channel array").
         chunk_size = 15
-        for ch in ("ticker", "ob_l2"):
+        for ch in ("ticker", "ob_l2", "all_trades"):
+            if ch in self._rejected_channels:
+                continue
             for i in range(0, len(syms), chunk_size):
                 batch = syms[i : i + chunk_size]
                 await ws.send(json.dumps(self.build_subscribe_payload(batch, channels=(ch,))))
+
+    async def _process_raw_frame(self, raw: str | bytes) -> bool:
+        """Parse and publish a raw WS frame; return True iff valid fresh market data was published."""
+        self._last_msg_ts_ms = now_ms()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(data, dict):
+            return False
+        msg_type = str(data.get("type") or "").lower()
+        if msg_type == "error":
+            logger.warning("Delta WS error payload: %s", data)
+            return False
+        if msg_type == "subscriptions":
+            for channel in data.get("channels") or []:
+                if channel.get("error"):
+                    ch_name = str(channel.get("name") or "").strip().lower()
+                    if ch_name:
+                        if ch_name not in self._rejected_channels:
+                            self._rejected_channels.add(ch_name)
+                            logger.warning(
+                                "Delta rejected subscription channel '%s' (suppressing future retries): %s",
+                                ch_name,
+                                channel,
+                            )
+                    else:
+                        logger.error("Delta rejected subscription: %s", channel)
+            return False
+        trade_print = parse_delta_trade_print(data, self._symbol_to_key)
+        if trade_print is not None:
+            self._last_data_ts_ms = max(self._last_data_ts_ms, int(trade_print["ts_ms"]))
+            await self.bus.publish_async("trade_print", trade_print)
+            return True
+        published_valid = False
+        for row in expand_delta_frame(data):
+            if not (row.get("ts") or row.get("timestamp")):
+                continue
+            tick, book = parse_delta_message(row, self._symbol_to_key, funding_is_percent=True)
+            if tick is not None and self._is_fresh_exchange_ts(tick.ts_ms):
+                self._last_data_ts_ms = max(self._last_data_ts_ms, tick.ts_ms)
+                await self.bus.publish_async("tick", tick)
+                published_valid = True
+            if book is not None and self._is_fresh_exchange_ts(book.ts_ms):
+                await self.bus.publish_async("book", book)
+                published_valid = True
+        return published_valid
+
+    def _is_fresh_exchange_ts(self, exch_ts_ms: int) -> bool:
+        """Skew-tolerant freshness check with auto-recalibration so clock shifts never lock out ticks."""
+        local_ms = now_ms()
+        raw_diff = local_ms - int(exch_ts_ms)
+        if self._clock_offset_ms is None:
+            if -5_000 <= raw_diff < 15_000:
+                self._clock_offset_ms = float(raw_diff)
+                self._stale_reject_streak = 0
+                return True
+            # Track consistent clock skew (e.g., local clock >10s ahead/behind exchange, bounded to ±5 min)
+            if abs(raw_diff) <= 300_000:
+                self._offset_samples.append(raw_diff)
+                if len(self._offset_samples) > 5:
+                    self._offset_samples = self._offset_samples[-5:]
+                if len(self._offset_samples) >= 3:
+                    recent = self._offset_samples[-3:]
+                    if (max(recent) - min(recent)) <= 3_000:
+                        self._clock_offset_ms = float(sorted(recent)[1])
+                        self._stale_reject_streak = 0
+                        return True
+            return False
+        adj_age = raw_diff - int(self._clock_offset_ms)
+        if -10_000 <= adj_age < 30_000:
+            self._clock_offset_ms = 0.9 * self._clock_offset_ms + 0.1 * float(raw_diff)
+            self._stale_reject_streak = 0
+            return True
+        # Auto-recalibrate if OS sleep/NTP/exchange clock shifted consistently
+        if abs(raw_diff) <= 300_000:
+            self._stale_reject_streak += 1
+            self._offset_samples.append(raw_diff)
+            if len(self._offset_samples) > 5:
+                self._offset_samples = self._offset_samples[-5:]
+            if self._stale_reject_streak >= 5:
+                recent = self._offset_samples[-3:]
+                if len(recent) >= 3 and (max(recent) - min(recent)) <= 5_000:
+                    self._clock_offset_ms = float(sorted(recent)[1])
+                    self._stale_reject_streak = 0
+                    return True
+        return False
 
     async def run(self) -> None:
         """Connect and stream 24/7 with exponential backoff reconnection and data-clock stall watchdog."""
@@ -331,26 +406,31 @@ class DeltaFeed:
             try:
                 async with websockets.connect(
                     self.ws_url,
-                    ping_interval=20,
-                    ping_timeout=15,
+                    ping_interval=30,
+                    ping_timeout=30,
                     max_size=2**22,
                 ) as ws:
                     self._ws = ws
                     self._connected = True
+                    self._clock_offset_ms = None
+                    self._offset_samples.clear()
+                    self._stale_reject_streak = 0
                     backoff = 1.0
                     if self._on_status_change:
                         self._on_status_change(True, "connected")
                     await self._send_subscriptions(ws)
                     last_data_mono = time.monotonic()
+                    raw_frames_seen = 0
 
                     async def _stall_watchdog(sock: Any) -> None:
                         while self._running and self._connected:
-                            await asyncio.sleep(8.0)
+                            await asyncio.sleep(15.0)
                             if (time.monotonic() - last_data_mono) >= self._stall_timeout_sec:
                                 self._stall_reconnects += 1
                                 logger.warning(
-                                    "Delta WS data-clock stalled for %.1fs; forcing reconnect",
+                                    "Delta WS data-clock stalled for %.1fs (raw_frames=%d); forcing reconnect",
                                     time.monotonic() - last_data_mono,
+                                    raw_frames_seen,
                                 )
                                 try:
                                     await sock.close()
@@ -363,37 +443,9 @@ class DeltaFeed:
                         async for raw in ws:
                             if not self._running:
                                 break
-                            self._last_msg_ts_ms = now_ms()
-                            last_data_mono = time.monotonic()
-                            try:
-                                data = json.loads(raw)
-                            except json.JSONDecodeError:
-                                continue
-                            if not isinstance(data, dict):
-                                continue
-                            msg_type = str(data.get("type") or "").lower()
-                            if msg_type == "error":
-                                logger.warning("Delta WS error payload: %s", data)
-                                continue
-                            if msg_type == "subscriptions":
-                                for channel in data.get("channels") or []:
-                                    if channel.get("error"):
-                                        logger.error("Delta rejected subscription: %s", channel)
-                                continue
-                            trade_print = parse_delta_trade_print(data, self._symbol_to_key)
-                            if trade_print is not None:
-                                self._last_data_ts_ms = max(self._last_data_ts_ms, int(trade_print["ts_ms"]))
-                                await self.bus.publish_async("trade_print", trade_print)
-                                continue
-                            for row in expand_delta_frame(data):
-                                if not (row.get("ts") or row.get("timestamp")):
-                                    continue
-                                tick, book = parse_delta_message(row, self._symbol_to_key, funding_is_percent=True)
-                                if tick is not None and -5000 <= now_ms() - tick.ts_ms < 15_000:
-                                    self._last_data_ts_ms = max(self._last_data_ts_ms, tick.ts_ms)
-                                    await self.bus.publish_async("tick", tick)
-                                if book is not None and -5000 <= now_ms() - book.ts_ms < 15_000:
-                                    await self.bus.publish_async("book", book)
+                            raw_frames_seen += 1
+                            if await self._process_raw_frame(raw):
+                                last_data_mono = time.monotonic()
                     finally:
                         watchdog_task.cancel()
             except asyncio.CancelledError:

@@ -1,7 +1,7 @@
 strategy_id = "sol_fut_climax_spike_fade_5m"
 underlying = "SOL"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesClimaxSpikeFadeStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

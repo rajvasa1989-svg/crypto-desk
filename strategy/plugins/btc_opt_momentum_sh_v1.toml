@@ -1,7 +1,7 @@
 strategy_id = "btc_opt_momentum_sh_v1"
 underlying = "BTC"
 instrument_type = "OPTIONS"
-entry_class = "StrategyImpl"
+entry_class = "OptionsDirectionalMomentumStrategy"
 enabled = false
 lifecycle_state = "SHADOW"
 parent_strategy_id = "btc_opt_momentum"

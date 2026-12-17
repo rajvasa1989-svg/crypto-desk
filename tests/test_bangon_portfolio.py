@@ -67,6 +67,16 @@ def test_inside_bar_breakout_direction_and_no_wknd() -> None:
     # Mother bar [95, 105], Inside bar [97, 103], Breakout bar closes at 107 with 1.5x vol
     strat.on_candle(_bar(ikey, 14400, ts + 15 * 14400_000, 99.0, 105.0, 95.0, 101.0, 100))
     strat.on_candle(_bar(ikey, 14400, ts + 16 * 14400_000, 100.0, 103.0, 97.0, 100.5, 100))
+    strat.on_book(
+        BookSnapshot(
+            instrument_key=ikey,
+            ts_ms=ts + 17 * 14400_000,
+            bid_prices=(106.99,),
+            bid_qtys=(5000,),
+            ask_prices=(107.01,),
+            ask_qtys=(5000,),
+        )
+    )
     sig = strat.on_candle(_bar(ikey, 14400, ts + 17 * 14400_000, 101.0, 108.0, 100.5, 107.0, 160))
     assert sig is not None
     assert sig.side == "BUY"
@@ -121,6 +131,16 @@ def test_fakeout_trap_bearish_sweep() -> None:
         strat.on_candle(_bar(ikey, 7200, ts + i * 7200_000, 30.0, 31.0, 29.0, 30.2, 100))
     # Bar sweeps above 31.0 high to 32.0, then next bar closes back inside at 30.5 (bearish)
     strat.on_candle(_bar(ikey, 7200, ts + 21 * 7200_000, 30.5, 32.0, 30.4, 31.2, 120))
+    strat.on_book(
+        BookSnapshot(
+            instrument_key=ikey,
+            ts_ms=ts + 22 * 7200_000,
+            bid_prices=(30.398,),
+            bid_qtys=(5000,),
+            ask_prices=(30.402,),
+            ask_qtys=(5000,),
+        )
+    )
     sig = strat.on_candle(_bar(ikey, 7200, ts + 22 * 7200_000, 31.1, 31.2, 30.3, 30.4, 130))
     assert sig is not None
     assert sig.side == "SELL"
@@ -147,13 +167,19 @@ def test_basis_spot_fade_and_funding_clv_fade() -> None:
     ts = WEEKDAY_TS_MS
     for i in range(21):
         mark = 2700.0 + (0.05 if i % 2 == 0 else -0.05)
-        basis_strat.on_tick(
-            Tick(xaut_key, ts + i * 14400_000, mark, 1, 1, mark_price=mark, spot_price=2700.0)
-        )
+        basis_strat.on_tick(Tick(xaut_key, ts + i * 14400_000, mark, 1, 1, mark_price=mark, spot_price=2700.0))
         basis_strat.on_candle(_bar(xaut_key, 14400, ts + i * 14400_000, 2700.0, 2705.0, 2695.0, 2701.0, 100))
     # Basis spikes to +35 bps and candle reverses red
-    basis_strat.on_tick(
-        Tick(xaut_key, ts + 21 * 14400_000, 2709.5, 1, 1, mark_price=2709.5, spot_price=2700.0)
+    basis_strat.on_tick(Tick(xaut_key, ts + 21 * 14400_000, 2709.5, 1, 1, mark_price=2709.5, spot_price=2700.0))
+    basis_strat.on_book(
+        BookSnapshot(
+            instrument_key=xaut_key,
+            ts_ms=ts + 21 * 14400_000,
+            bid_prices=(2703.95,),
+            bid_qtys=(5000,),
+            ask_prices=(2704.05,),
+            ask_qtys=(5000,),
+        )
     )
     sig_b = basis_strat.on_candle(_bar(xaut_key, 14400, ts + 21 * 14400_000, 2709.5, 2710.0, 2703.0, 2704.0, 120))
     assert sig_b is not None
@@ -181,11 +207,19 @@ def test_basis_spot_fade_and_funding_clv_fade() -> None:
         fund_strat.on_candle(_bar(doge_key, 3600, ts + i * 3600_000, 0.25, 0.255, 0.245, 0.251, 500))
     # Crowded positive funding + heavy closes near bar lows (negative CLV)
     fund_strat.on_tick(Tick(doge_key, ts + 24 * 3600_000, 0.26, 1, 1, funding_rate=0.00060))
+    fund_strat.on_book(
+        BookSnapshot(
+            instrument_key=doge_key,
+            ts_ms=ts + 24 * 3600_000,
+            bid_prices=(0.2509,),
+            bid_qtys=(5000,),
+            ask_prices=(0.2511,),
+            ask_qtys=(5000,),
+        )
+    )
     sig_f = None
     for j in range(3):
-        sig_f = fund_strat.on_candle(
-            _bar(doge_key, 3600, ts + (24 + j) * 3600_000, 0.260, 0.262, 0.250, 0.251, 600)
-        )
+        sig_f = fund_strat.on_candle(_bar(doge_key, 3600, ts + (24 + j) * 3600_000, 0.260, 0.262, 0.250, 0.251, 600))
         if sig_f is not None:
             break
     assert sig_f is not None
@@ -218,12 +252,11 @@ def test_options_iron_condor_vrp_and_expiry_cutoff() -> None:
     strat.on_tick(Tick(ce_key, ts, 650.0, 1, 1, iv=0.85, delta=0.48))
     strat.on_tick(Tick(pe_key, ts, 640.0, 1, 1, iv=0.84, delta=-0.52))
     sig = strat.on_candle(_bar(perp_key, 3600, ts, 95000.0, 95060.0, 94940.0, 94990.0, 100))
-    assert sig is not None
-    assert sig.side == "SELL"
-    assert sig.meta["order_type"] == "MAKER"
-    assert sig.exit_plan is not None and sig.exit_plan.target_pct == 0.75 and sig.exit_plan.sl_pct == 1.50
+    # FIX-09: naked single-leg short option emission is disabled; 4-leg condors use execution/iron_condor.py
+    assert sig is None
+    assert "Disabled" in strat._last_scan_state
 
-    # 11:00 UTC is 1h before 12:00 UTC expiry -> blocked by expiry cutoff
+    # 11:00 UTC is 1h before 12:00 UTC expiry -> also returns None
     cutoff_ts = int(datetime(2026, 12, 9, 11, 0, tzinfo=UTC).timestamp() * 1000)
     strat._bars_since_signal = 99
     strat.on_tick(Tick(ce_key, cutoff_ts, 650.0, 1, 1, iv=0.85, delta=0.48))
@@ -251,17 +284,29 @@ def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None
         ts_ms=WEEKDAY_TS_MS,
     )
     sig_maker = Signal(
-        "s1", "btc_fut_inside_bar_4h", spec.instrument_key, "BUY", 10, 95000.0, WEEKDAY_TS_MS,
+        "s1",
+        "btc_fut_inside_bar_4h",
+        spec.instrument_key,
+        "BUY",
+        10,
+        95000.0,
+        WEEKDAY_TS_MS,
         meta={"order_type": "MAKER"},
     )
     sig_taker = Signal(
-        "s2", "btc_fut_inside_bar_4h", spec.instrument_key, "BUY", 10, 95000.0, WEEKDAY_TS_MS,
+        "s2",
+        "btc_fut_inside_bar_4h",
+        spec.instrument_key,
+        "BUY",
+        10,
+        95000.0,
+        WEEKDAY_TS_MS,
         meta={"order_type": "TAKER"},
     )
     ord_m = broker.execute_signal(sig_maker, spec=spec, book=book)
     ord_t = broker.execute_signal(sig_taker, spec=spec, book=book)
     assert ord_m.charges < ord_t.charges
-    assert ord_m.price < ord_t.price
+    assert ord_m.price > book.bid_prices[0]
 
     # Daemon: 2h/4h bars configured + size_mult = 0.5 halves lot count
     daemon = CryptoDeskDaemon(data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
@@ -269,12 +314,28 @@ def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None
     assert 14400 in daemon.bar_builder.timeframes_sec
     ep = ExitPlan(sl_pct=0.015, target_pct=0.030, max_hold_min=2880, max_spread_bps=35.0)
     full_sig = Signal(
-        "s3", "xaut_fut_basis_spot_4h", spec.instrument_key, "SELL", 1, 2700.0, WEEKDAY_TS_MS,
-        meta={"size_mult": "1.0"}, exit_plan=ep, underlying="XAUT",
+        "s3",
+        "xaut_fut_basis_spot_4h",
+        spec.instrument_key,
+        "SELL",
+        1,
+        2700.0,
+        WEEKDAY_TS_MS,
+        meta={"size_mult": "1.0"},
+        exit_plan=ep,
+        underlying="XAUT",
     )
     half_sig = Signal(
-        "s4", "xaut_fut_basis_spot_4h", spec.instrument_key, "SELL", 1, 2700.0, WEEKDAY_TS_MS,
-        meta={"size_mult": "0.5"}, exit_plan=ep, underlying="XAUT",
+        "s4",
+        "xaut_fut_basis_spot_4h",
+        spec.instrument_key,
+        "SELL",
+        1,
+        2700.0,
+        WEEKDAY_TS_MS,
+        meta={"size_mult": "0.5"},
+        exit_plan=ep,
+        underlying="XAUT",
     )
     q_full = daemon._size_signal_for_capital(full_sig, spec).qty
     q_half = daemon._size_signal_for_capital(half_sig, spec).qty
@@ -344,9 +405,17 @@ def test_oi_momentum_build_and_quantile_vol_squeeze() -> None:
         c = Candle(xrp_key, 3600, ts + i * 3600_000, 1.00, 1.005, 0.995, 1.00, 500, oi=100_000)
         assert oi_strat.on_candle(c) is None
     # +2% price and +4% OI over 4 bars -> BUY
-    sig_long = oi_strat.on_candle(
-        Candle(xrp_key, 3600, ts + 18 * 3600_000, 1.00, 1.025, 0.998, 1.02, 700, oi=104_000)
+    oi_strat.on_book(
+        BookSnapshot(
+            instrument_key=xrp_key,
+            ts_ms=ts + 18 * 3600_000,
+            bid_prices=(1.0195,),
+            bid_qtys=(500,),
+            ask_prices=(1.0205,),
+            ask_qtys=(500,),
+        )
     )
+    sig_long = oi_strat.on_candle(Candle(xrp_key, 3600, ts + 18 * 3600_000, 1.00, 1.025, 0.998, 1.02, 700, oi=104_000))
     assert sig_long is not None and sig_long.side == "BUY" and sig_long.meta["order_type"] == "MAKER"
 
     # SHORT-only 4h cartridge rejects bullish OI expansion
@@ -364,10 +433,21 @@ def test_oi_momentum_build_and_quantile_vol_squeeze() -> None:
     )
     for i in range(18):
         oi_4h_short.on_candle(Candle(xrp_key, 14400, ts + i * 14400_000, 1.00, 1.005, 0.995, 1.00, 500, oi=100_000))
-    assert oi_4h_short.on_candle(
-        Candle(xrp_key, 14400, ts + 18 * 14400_000, 1.00, 1.025, 0.998, 1.02, 700, oi=104_000)
-    ) is None
+    assert (
+        oi_4h_short.on_candle(Candle(xrp_key, 14400, ts + 18 * 14400_000, 1.00, 1.025, 0.998, 1.02, 700, oi=104_000))
+        is None
+    )
     # Bearish OI expansion (-2% price, +4% OI) -> SELL
+    oi_4h_short.on_book(
+        BookSnapshot(
+            instrument_key=xrp_key,
+            ts_ms=ts + 19 * 14400_000,
+            bid_prices=(0.9799,),
+            bid_qtys=(5000,),
+            ask_prices=(0.9801,),
+            ask_qtys=(5000,),
+        )
+    )
     sig_short = oi_4h_short.on_candle(
         Candle(xrp_key, 14400, ts + 19 * 14400_000, 1.00, 1.002, 0.975, 0.98, 700, oi=104_500)
     )
@@ -404,5 +484,15 @@ def test_oi_momentum_build_and_quantile_vol_squeeze() -> None:
         zec_strat.on_candle(_bar(zec_key, 3600, t_start + i * 3600_000, px, px + 0.1, px - 0.1, px, 100))
     # Place breakout bar at 14:00 UTC (inside 07-21 UTC US/EU session)
     t_brk = int(datetime(2026, 12, 10, 14, 0, tzinfo=UTC).timestamp() * 1000)
+    zec_strat.on_book(
+        BookSnapshot(
+            instrument_key=zec_key,
+            ts_ms=t_brk,
+            bid_prices=(51.99,),
+            bid_qtys=(5000,),
+            ask_prices=(52.01,),
+            ask_qtys=(5000,),
+        )
+    )
     sig_zec = zec_strat.on_candle(_bar(zec_key, 3600, t_brk, 50.0, 52.5, 49.9, 52.0, 200))
     assert sig_zec is not None and sig_zec.side == "BUY" and sig_zec.meta["size_mult"] == "0.500"

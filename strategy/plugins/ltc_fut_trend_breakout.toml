@@ -1,7 +1,7 @@
 strategy_id = "ltc_fut_trend_breakout"
 underlying = "LTC"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesTrendBreakoutStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

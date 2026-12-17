@@ -1,7 +1,7 @@
 strategy_id = "xrp_fut_vwap_reversion"
 underlying = "XRP"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesVWAPMeanReversionStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

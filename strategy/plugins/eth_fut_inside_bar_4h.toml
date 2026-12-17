@@ -1,7 +1,7 @@
 strategy_id = "eth_fut_inside_bar_4h"
 underlying = "ETH"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesInsideBarBreakoutStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

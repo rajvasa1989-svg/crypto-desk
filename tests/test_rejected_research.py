@@ -118,13 +118,18 @@ def test_manual_dashboard_digest_and_option_expiry(tmp_path):
         exit_plan=ExitPlan(0.25, 0.5),
     )
     assert desk.rejected.enter(sig, spec, "FEE", ts, None, 100, "BULL")
-    assert desk.rejected.book.all_positions()[0].exit_plan.max_hold_min <= 9
+    ep = desk.rejected.book.all_positions()[0].exit_plan
+    assert ep is not None and ep.max_hold_min is not None and ep.max_hold_min <= 9
     desk.rejected.mark("option", 3, ts + 1, None, 100)
     report = desk._research_snapshot()
     assert report["simulated"][0]["net"] < 0
     app = create_app(desk.store, plugins_dir=tmp_path / "plugins", state_provider=lambda: {"research": report})
     with TestClient(app) as client:
-        csrf = client.get("/api/boot").json()["csrf_token"]
+        import re as _re
+
+        m = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+        assert m is not None
+        csrf = m.group(1)
         digest = client.post("/api/digest/generate", json={}, headers={CSRF_HEADER: csrf}).json()["digest"]
         assert digest["research"] == report
         assert client.get("/api/state").json()["paper_research"] == report

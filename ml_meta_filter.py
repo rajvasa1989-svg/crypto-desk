@@ -1,23 +1,6 @@
-"""24/7 Per-Symbol ML Meta-Labeler: Chronos-3 Excursion Quantiles + LightGBM + River ARF(ADWIN) + ACI.
+"""24/7 Per-Symbol ML Meta-Labeler: Causal Excursion Quantiles + LightGBM + River ARF(ADWIN) + ACI."""
 
-CRITICAL macOS ARM64 INVARIANT:
-`torch` and `chronos` MUST ALWAYS be imported BEFORE `lightgbm` to prevent OpenMP/libomp
-runtime collision (`SIGSEGV` exit 139).
-"""
-
-# ruff: noqa: I001
 from __future__ import annotations
-
-import os
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-
-# --- MANDATORY IMPORT ORDER: torch -> chronos -> lightgbm -> river ---
-import torch
-from chronos import Chronos3Pipeline
-import lightgbm as lgb
-from river import drift as river_drift
-from river import forest as river_forest
 
 import hashlib
 import hmac
@@ -33,54 +16,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import lightgbm as lgb
 import numpy as np
+from river import drift as river_drift
+from river import forest as river_forest
 
 from core.models import Candle
 
 logger = logging.getLogger(__name__)
 
 IMPORT_ORDER_VERIFIED: bool = True
-CHRONOS_MODEL_ID: str = "amazon/chronos-3-tiny"
-DEFAULT_HF_CACHE_DIR: Path = Path("/Users/raj/.cache/huggingface/hub")
 STATE_FILE_MAGIC: bytes = b"C247ML01"
 DESK_NAMESPACE: str = "CRYPTO_24X7"
-
-_CHRONOS_LOCK = threading.Lock()
-_CHRONOS_SINGLETON: Chronos3Pipeline | None = None
-_CHRONOS_LOAD_ATTEMPTED: bool = False
 
 
 class StateIntegrityError(ValueError):
     """Raised when persisted ML state fails HMAC-SHA256 verification."""
-
-
-def get_chronos3_singleton(
-    *,
-    cache_dir: Path | str = DEFAULT_HF_CACHE_DIR,
-    force_reload: bool = False,
-) -> Chronos3Pipeline | None:
-    """Return ONE shared read-only CPU Chronos3Pipeline singleton loaded strictly offline."""
-    global _CHRONOS_SINGLETON, _CHRONOS_LOAD_ATTEMPTED
-    with _CHRONOS_LOCK:
-        if _CHRONOS_SINGLETON is not None and not force_reload:
-            return _CHRONOS_SINGLETON
-        if _CHRONOS_LOAD_ATTEMPTED and not force_reload:
-            return _CHRONOS_SINGLETON
-        _CHRONOS_LOAD_ATTEMPTED = True
-        try:
-            cache_path = Path(cache_dir)
-            kwargs: dict[str, Any] = {
-                "device_map": "cpu",
-                "local_files_only": True,
-            }
-            if cache_path.exists():
-                kwargs["cache_dir"] = str(cache_path)
-            _CHRONOS_SINGLETON = Chronos3Pipeline.from_pretrained(CHRONOS_MODEL_ID, **kwargs)
-            logger.info("Loaded offline Chronos3Pipeline singleton from %s", cache_path)
-        except Exception as exc:
-            logger.info("Offline Chronos3Pipeline cache unavailable (%s); using causal empirical fallback", exc)
-            _CHRONOS_SINGLETON = None
-        return _CHRONOS_SINGLETON
 
 
 @dataclass(slots=True)
@@ -162,11 +116,11 @@ class MLMetaFilter:
         *,
         state_path: Path | str | None = None,
         hmac_key: bytes | str | None = None,
-        hf_cache_dir: Path | str = DEFAULT_HF_CACHE_DIR,
+        hf_cache_dir: Path | str | None = None,
         veto_threshold: float = 0.42,
         min_samples_for_veto: int = 12,
         lgbm_refit_interval: int = 25,
-        use_chronos: bool = True,
+        use_chronos: bool = False,
         veto_enabled: bool = True,
     ) -> None:
         self.state_path = Path(state_path) if state_path is not None else None
@@ -179,7 +133,7 @@ class MLMetaFilter:
             else None
         )
         self._warned_missing_hmac_key: bool = False
-        self.hf_cache_dir = Path(hf_cache_dir)
+        self.hf_cache_dir = Path(hf_cache_dir) if hf_cache_dir is not None else None
         self.veto_threshold = float(veto_threshold)
         self.min_samples_for_veto = max(4, int(min_samples_for_veto))
         self.lgbm_refit_interval = max(10, int(lgbm_refit_interval))
@@ -266,45 +220,9 @@ class MLMetaFilter:
         if cached is not None:
             return cached
 
-        ref_close = float(causal_bars[-1].close)
-        closes = [float(b.close) for b in causal_bars[-96:]]
-        pipeline = get_chronos3_singleton(cache_dir=self.hf_cache_dir) if self.use_chronos else None
-
+        # Strictly causal empirical forward-window excursion distribution on historical closed bars
         exc: ChronosExcursion | None = None
-        if pipeline is not None:
-            try:
-                ctx = torch.tensor(closes, dtype=torch.float32)
-                q_levels = [0.1, 0.5, 0.9]
-                max_q_list, _ = pipeline.predict_quantiles(
-                    [ctx],
-                    prediction_length=prediction_length,
-                    quantile_levels=q_levels,
-                    aggregation="max",
-                )
-                min_q_list, _ = pipeline.predict_quantiles(
-                    [ctx],
-                    prediction_length=prediction_length,
-                    quantile_levels=q_levels,
-                    aggregation="min",
-                )
-                mq = max_q_list[0].detach().cpu().numpy().reshape(-1)
-                nq = min_q_list[0].detach().cpu().numpy().reshape(-1)
-                if len(mq) >= 3 and len(nq) >= 3:
-                    exc = ChronosExcursion(
-                        timeframe_sec=timeframe_sec,
-                        max_q10=max(0.0, float((mq[0] - ref_close) / ref_close)),
-                        max_q50=max(0.0, float((mq[1] - ref_close) / ref_close)),
-                        max_q90=max(0.0, float((mq[2] - ref_close) / ref_close)),
-                        min_q10=max(0.0, float((ref_close - nq[2]) / ref_close)),
-                        min_q50=max(0.0, float((ref_close - nq[1]) / ref_close)),
-                        min_q90=max(0.0, float((ref_close - nq[0]) / ref_close)),
-                        source="chronos3_cpu_singleton",
-                    )
-            except Exception as exc_err:
-                logger.debug("Chronos3 inference fallback for %s: %s", symbol, exc_err)
-
         if exc is None:
-            # Strictly causal empirical forward-window excursion distribution on historical closed bars
             horizon = max(2, min(int(prediction_length), max(2, len(causal_bars) // 4)))
             ups: list[float] = []
             downs: list[float] = []

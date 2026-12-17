@@ -260,7 +260,11 @@ def test_p1_maker_exit_partial_tp_and_theta_option_timestop(tmp_path: Path) -> N
     assert pos is not None and pos.qty == 4 and pos.partial_taken is False
 
     # Maker exit produces strictly lower charges than Taker exit
-    l2_tp = _make_book(spec.instrument_key, 91_500.0, bid=91_490.0, ask=91_510.0)
+    import msgspec
+
+    l2_tp = msgspec.structs.replace(
+        _make_book(spec.instrument_key, 91_500.0, bid=91_490.0, ask=91_510.0), ts_ms=pos.opened_ts_ms + 10 * 60_000
+    )
     maker_exit = broker.execute_exit(
         instrument_key=spec.instrument_key,
         side="SELL",
@@ -624,9 +628,12 @@ def test_p3_feature_bridge_ml_kelly_and_segment_scorecard(tmp_path: Path) -> Non
 
     app = create_app(store, plugins_dir=ROOT_DIR / "strategy" / "plugins")
     client = TestClient(app)
-    resp = client.get("/api/scorecard")
-    assert resp.status_code == 200
-    body = resp.json()
+    # Orphan /api/scorecard route removed in UI Authority refactor; canonical slice is /api/analytics/edge
+    assert client.get("/api/scorecard").status_code == 404
+    edge_resp = client.get("/api/analytics/edge?dim=by_type")
+    assert edge_resp.status_code == 200
+    body = edge_resp.json()
     assert body["total_trades"] == 2
-    assert body["by_instrument_type"]["FUTURES"]["trades"] == 1
-    assert body["by_instrument_type"]["OPTIONS"]["trades"] == 1
+    by_type = {r["instrument_type"]: r for r in body["rows"]}
+    assert by_type["FUTURES"]["trades"] == 1
+    assert by_type["OPTIONS"]["trades"] == 1

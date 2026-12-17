@@ -1,7 +1,7 @@
 strategy_id = "ltc_fut_vwap_reversion"
 underlying = "LTC"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesVWAPMeanReversionStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from config import OPTIONS_ENABLED_UNDERLYINGS, ROOT_DIR, SUPPORTED_UNDERLYINGS, Settings
 from core.clock import is_live_market_hours, is_market_session_window, now_ms
-from core.models import ExitPlan, Signal
+from core.models import BookSnapshot, ExitPlan, Signal
 from core.store import DeskStore
 from daemon import CryptoDeskDaemon
 from dashboard.app import CSRF_HEADER, create_app
@@ -295,7 +295,12 @@ def test_dashboard_api_csrf_and_toml_workbench(tmp_path: Path) -> None:
     hdata = h.json()
     assert hdata["port"] == 8503
     assert hdata["strategies_count"] == 55
-    csrf = hdata["csrf_token"]
+    assert "csrf_token" not in hdata
+    import re as _re
+
+    m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+    assert m_csrf is not None
+    csrf = m_csrf.group(1)
 
     # Rejects missing CSRF
     assert client.post("/api/control/halt", json={"halted": True}).status_code == 403
@@ -304,13 +309,11 @@ def test_dashboard_api_csrf_and_toml_workbench(tmp_path: Path) -> None:
     assert r.status_code == 200
     assert r.json()["halted"] is True
 
-    # Reads TOML cartridge
-    t = client.get("/api/strategies/btc_fut_trend_breakout/toml")
-    assert t.status_code == 200
-    assert 'strategy_id = "btc_fut_trend_breakout"' in t.json()["content"]
-
-    # Path traversal blocked
+    # Orphan TOML route is pruned (404); strategy metadata is exposed via canonical /api/state
+    assert client.get("/api/strategies/btc_fut_trend_breakout/toml").status_code == 404
     assert client.get("/api/strategies/..%2Fconfig/toml").status_code in {400, 404}
+    snap_strats = client.get("/api/state").json()["strategies"]
+    assert any(s["strategy_id"] == "btc_fut_trend_breakout" for s in snap_strats)
 
 
 def test_strategy_fixes_squeeze_expiry_option_quote_and_funding_units() -> None:
@@ -387,8 +390,7 @@ def test_strategy_fixes_squeeze_expiry_option_quote_and_funding_units() -> None:
 
     # 4) VWAP zero-volume fallback & Wilder RSI bounds
     zero_vol_bars = [
-        Candle("X", 300, base_ts + i * 300_000, 100.0 + i, 101.0 + i, 99.0 + i, 100.0 + i, 0)
-        for i in range(6)
+        Candle("X", 300, base_ts + i * 300_000, 100.0 + i, 101.0 + i, 99.0 + i, 100.0 + i, 0) for i in range(6)
     ]
     vwap, std = vwap_and_std(zero_vol_bars, 6)
     assert abs(vwap - 102.5) < 1e-6 and std > 0.0
@@ -433,6 +435,16 @@ def test_session_filter_reversal_bar_and_dte_roll() -> None:
     # Red crash bar -> close < open -> must NOT emit BUY
     assert strat.on_candle(Candle("DELTA_PERP:OILUSD", 300, ts_wed_12, 129.8, 129.9, 125.0, 125.5, 50)) is None
     # Green reversal bar -> close > open while still stretched -> emits BUY
+    strat.on_book(
+        BookSnapshot(
+            instrument_key="DELTA_PERP:OILUSD",
+            ts_ms=ts_wed_12 + 300_000,
+            bid_prices=(125.95,),
+            bid_qtys=(50,),
+            ask_prices=(126.05,),
+            ask_qtys=(50,),
+        )
+    )
     sig = strat.on_candle(Candle("DELTA_PERP:OILUSD", 300, ts_wed_12 + 300_000, 125.0, 126.2, 124.9, 126.0, 50))
     assert sig is not None and sig.side == "BUY"
 
@@ -547,24 +559,21 @@ def test_dashboard_v2_upgrade_gate_funnel_toggle_reconcile_and_public_ws(tmp_pat
         command_handler=daemon.handle_command,
     )
     client = TestClient(app)
-    csrf = client.get("/api/health").json()["csrf_token"]
+    import re as _re
 
-    # 3) Force a paper trade -> logs gate_pass, populates R/MFE on open position
-    r_trade = client.post(
-        "/api/control/test-paper-trade",
-        json={"underlying": "BTC", "side": "BUY", "ref_price": 95_000.0},
-        headers={CSRF_HEADER: csrf},
-    )
-    assert r_trade.status_code == 200 and r_trade.json()["status"] == "ok"
+    m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+    assert m_csrf is not None
+    csrf = m_csrf.group(1)
+
+    # 3) Force a paper trade via daemon handler (orphan HTTP route pruned) -> logs gate_pass, populates R/MFE
+    assert client.post("/api/control/test-paper-trade", json={}, headers={CSRF_HEADER: csrf}).status_code == 404
+    r_trade = daemon.handle_command("force_paper_trade", {"underlying": "BTC", "side": "BUY", "ref_price": 95_000.0})
+    assert r_trade["status"] == "ok"
 
     # 4) Halt desk and attempt another trade -> logs gate_block
     client.post("/api/control/halt", json={"halted": True}, headers={CSRF_HEADER: csrf})
-    r_blk = client.post(
-        "/api/control/test-paper-trade",
-        json={"underlying": "ETH", "side": "BUY", "ref_price": 3_400.0},
-        headers={CSRF_HEADER: csrf},
-    )
-    assert r_blk.json()["status"] == "blocked"
+    r_blk = daemon.handle_command("force_paper_trade", {"underlying": "ETH", "side": "BUY", "ref_price": 3_400.0})
+    assert r_blk["status"] == "blocked"
 
     # 5) Verify /api/state (including 5 crypto-native telemetry blocks) and /api/gate-funnel
     snap = client.get("/api/state").json()
@@ -611,20 +620,15 @@ def test_plumbing_persistent_freeze_instrument_pause_trade_detail_logs_and_idemp
         command_handler=daemon.handle_command,
     )
     client = TestClient(app)
-    csrf = client.get("/api/health").json()["csrf_token"]
+    import re as _re
 
-    # 1) Freeze lock persists across app restart (create_app re-reads frozen_strategies.json)
-    fz = client.post("/api/strategies/btc_fut_trend_breakout/freeze", headers={CSRF_HEADER: csrf})
-    assert fz.status_code == 200 and fz.json()["frozen"] is True
-    app2 = create_app(
-        daemon.store,
-        plugins_dir=tmp_plugins,
-        state_provider=daemon.state_snapshot,
-        command_handler=daemon.handle_command,
-    )
-    client2 = TestClient(app2)
-    toml_meta = client2.get("/api/strategies/btc_fut_trend_breakout/toml").json()
-    assert toml_meta["frozen"] is True
+    m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+    assert m_csrf is not None
+    csrf = m_csrf.group(1)
+
+    # 1) Orphan /freeze and /toml routes are pruned (404)
+    assert client.post("/api/strategies/btc_fut_trend_breakout/freeze", headers={CSRF_HEADER: csrf}).status_code == 404
+    assert client.get("/api/strategies/btc_fut_trend_breakout/toml").status_code == 404
 
     # 2) Per-instrument pause blocks only SOL while allowing BTC
     p_res = client.post(
@@ -633,21 +637,13 @@ def test_plumbing_persistent_freeze_instrument_pause_trade_detail_logs_and_idemp
         headers={CSRF_HEADER: csrf},
     )
     assert p_res.status_code == 200 and p_res.json()["paused"] is True
-    sol_try = client.post(
-        "/api/control/test-paper-trade",
-        json={"underlying": "SOL", "side": "BUY", "ref_price": 60.0},
-        headers={CSRF_HEADER: csrf},
-    )
-    assert sol_try.json()["status"] == "blocked"
-    assert "UNDERLYING_PAUSED:SOL" in sol_try.json()["reason"]
+    sol_try = daemon.handle_command("force_paper_trade", {"underlying": "SOL", "side": "BUY", "ref_price": 60.0})
+    assert sol_try["status"] == "blocked"
+    assert "UNDERLYING_PAUSED:SOL" in sol_try["reason"]
 
-    btc_try = client.post(
-        "/api/control/test-paper-trade",
-        json={"underlying": "BTC", "side": "BUY", "ref_price": 95_000.0},
-        headers={CSRF_HEADER: csrf},
-    )
-    assert btc_try.json()["status"] == "ok"
-    pid = btc_try.json()["position_id"]
+    btc_try = daemon.handle_command("force_paper_trade", {"underlying": "BTC", "side": "BUY", "ref_price": 95_000.0})
+    assert btc_try["status"] == "ok"
+    pid = btc_try["position_id"]
 
     # 3) Idempotent double-close: second close returns not_found and creates only 1 trade row
     c1 = client.post(f"/api/positions/{pid}/close", headers={CSRF_HEADER: csrf}).json()
@@ -684,16 +680,16 @@ def test_24h_quant_digest_generation_api_and_csrf(tmp_path: Path) -> None:
         command_handler=daemon.handle_command,
     )
     client = TestClient(app)
-    csrf = client.get("/api/health").json()["csrf_token"]
+    import re as _re
+
+    m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+    assert m_csrf is not None
+    csrf = m_csrf.group(1)
 
     # Create and close one paper trade so the 24h digest has non-empty trade attribution
-    t_open = client.post(
-        "/api/control/test-paper-trade",
-        json={"underlying": "BTC", "side": "BUY", "ref_price": 95_000.0},
-        headers={CSRF_HEADER: csrf},
-    )
-    assert t_open.status_code == 200 and t_open.json()["status"] == "ok"
-    pid = t_open.json()["position_id"]
+    t_open = daemon.handle_command("force_paper_trade", {"underlying": "BTC", "side": "BUY", "ref_price": 95_000.0})
+    assert t_open["status"] == "ok"
+    pid = t_open["position_id"]
     t_close = client.post(f"/api/positions/{pid}/close", headers={CSRF_HEADER: csrf})
     assert t_close.status_code == 200 and t_close.json()["status"] == "ok"
 
@@ -851,7 +847,8 @@ def test_smart_exits_streak_lock_regime_filter_and_scanner(tmp_path: Path) -> No
     # Move +1.25R -> stop_price moves above entry (+0.15% buffer)
     exits = book_mgr.mark_to_market(btc_spec.instrument_key, pos1.entry_price * 1.025, t0 + 10 * 60_000)
     assert exits == []
-    assert book_mgr.all_positions()[0].stop_price > pos1.entry_price
+    stop1 = book_mgr.all_positions()[0].stop_price
+    assert stop1 is not None and stop1 > pos1.entry_price
 
     # No premature DEAD_SCRATCH at 82m; exits cleanly on TIME_STOP at 120m
     sig2 = Signal(
@@ -1209,7 +1206,7 @@ def test_rich_ws_telemetry_mfe_mae_context_and_l2_replay(tmp_path: Path) -> None
             "type": "v2/ticker",
             "symbol": "C-BTC-47800-131226",
             "close": "340.0",
-            "size": 122775,
+            "volume": 122775,
             "oi_contracts": 41937,
             "mark_basis": "-0.0005",
             "oi_change_usd_6h": "1469090.98",
@@ -1250,7 +1247,7 @@ def test_rich_ws_telemetry_mfe_mae_context_and_l2_replay(tmp_path: Path) -> None
         entry_context={"reg_1h_trend": "BULL", "spread_bps": 1.2},
     )
     assert pos.initial_risk_inr > 0.0
-    book_mgr.mark_to_market(btc_spec.instrument_key, o_in.price * 0.99, t0 + 60_000)   # 1% adverse (MAE)
+    book_mgr.mark_to_market(btc_spec.instrument_key, o_in.price * 0.99, t0 + 60_000)  # 1% adverse (MAE)
     book_mgr.mark_to_market(btc_spec.instrument_key, o_in.price * 1.03, t0 + 120_000)  # 3% favorable (MFE)
     o_out = broker.execute_exit(
         instrument_key=pos.instrument_key,
@@ -1346,7 +1343,8 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
     assert book_mgr.all_positions()[0].stop_price == orig_stop
     # +1.25R (+2.5%) -> triggers Futures Auto-BE (+1.20R)
     book_mgr.mark_to_market(btc_spec.instrument_key, pos_fut.entry_price * 1.025, t0 + 120_000)
-    assert book_mgr.all_positions()[0].stop_price > pos_fut.entry_price
+    stop_fut = book_mgr.all_positions()[0].stop_price
+    assert stop_fut is not None and stop_fut > pos_fut.entry_price
 
     # 1b) Variable ATR-adaptive ExitPlan tightens to 0.85x in calm markets and widens to 1.20x in volatile markets
     base_ep = ExitPlan(sl_pct=0.018, target_pct=0.036, trail_activate_pct=0.0198, trail_step_pct=0.009)
@@ -1359,18 +1357,14 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
         exit_plan=base_ep,
     )
     for i in range(20):
-        strat._candles.append(
-            Candle(btc_spec.instrument_key, 900, t0 + i * 900_000, 50000, 50025, 49975, 50000, 10)
-        )
+        strat._candles.append(Candle(btc_spec.instrument_key, 900, t0 + i * 900_000, 50000, 50025, 49975, 50000, 10))
     calm_ep, calm_ratio, _ = strat._resolve_adaptive_exit_plan(50000.0)
     assert calm_ratio == 0.85
     assert calm_ep.sl_pct == round(base_ep.sl_pct * 0.85, 5)
     assert calm_ep.target_pct == round(base_ep.target_pct * 0.85, 5)
     strat._candles.clear()
     for i in range(20):
-        strat._candles.append(
-            Candle(btc_spec.instrument_key, 900, t0 + i * 900_000, 50000, 50500, 49500, 50000, 10)
-        )
+        strat._candles.append(Candle(btc_spec.instrument_key, 900, t0 + i * 900_000, 50000, 50500, 49500, 50000, 10))
     vol_ep, vol_ratio, _ = strat._resolve_adaptive_exit_plan(50000.0)
     assert vol_ratio == 1.20
     assert vol_ep.sl_pct == round(base_ep.sl_pct * 1.20, 5)
@@ -1453,6 +1447,16 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
         fut_capped.on_candle(c)
         fut_uncapped.on_candle(c)
     huge_bar = Candle("DELTA_PERP:BTCUSD", 900, base_ts + 16 * 900_000, 50040.0, 52000.0, 50030.0, 51900.0, 500)
+    _b_huge = BookSnapshot(
+        instrument_key="DELTA_PERP:BTCUSD",
+        ts_ms=base_ts + 16 * 900_000,
+        bid_prices=(51899.0,),
+        bid_qtys=(5000,),
+        ask_prices=(51901.0,),
+        ask_qtys=(5000,),
+    )
+    fut_capped.on_book(_b_huge)
+    fut_uncapped.on_book(_b_huge)
     assert fut_capped.on_candle(huge_bar) is None
     assert fut_uncapped.on_candle(huge_bar) is not None
 
@@ -1542,11 +1546,8 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
     assert sh_meta["telemetry"]["open_positions"] == 1
 
     # Hit target via on_tick -> closes shadow position cleanly in shadow_desk.db without touching Paper trades
-    asyncio.run(
-        daemon.on_tick(
-            Tick(btc_spec.instrument_key, now_ms() + 60_000, spos.target_price + 50.0, 10, 50)
-        )
-    )
+    assert spos.target_price is not None
+    asyncio.run(daemon.on_tick(Tick(btc_spec.instrument_key, now_ms() + 60_000, spos.target_price + 50.0, 10, 50)))
     assert len(daemon.shadow_book.all_positions()) == 0
     assert len(daemon.shadow_store.query("SELECT * FROM trades")) == 1
     assert len(daemon.store.query("SELECT * FROM trades")) == 0
@@ -1632,10 +1633,10 @@ def test_options_exit_context_uses_contract_spread_not_perp(tmp_path: Path) -> N
     daemon._books[opt_spec.instrument_key] = BookSnapshot(
         instrument_key=opt_spec.instrument_key,
         ts_ms=ts,
-        bid_prices=[190.0, 188.0],
-        bid_qtys=[12, 20],
-        ask_prices=[210.0, 212.0],
-        ask_qtys=[15, 25],
+        bid_prices=(190.0, 188.0),
+        bid_qtys=(12, 20),
+        ask_prices=(210.0, 212.0),
+        ask_qtys=(15, 25),
     )
     sig = Signal(
         signal_id="s_opt_ctx_1",
@@ -1811,10 +1812,10 @@ def test_options_trend_breakout_and_l2_obi_wall_guard() -> None:
         BookSnapshot(
             "DELTA_PERP:BTCUSD",
             t0 + 22 * 900_000,
-            bid_prices=[48_400.0],
-            bid_qtys=[200],
-            ask_prices=[48_401.0],
-            ask_qtys=[800],
+            bid_prices=(48_400.0,),
+            bid_qtys=(200,),
+            ask_prices=(48_401.0,),
+            ask_qtys=(800,),
         )
     )
     strat.on_tick(
@@ -1841,10 +1842,10 @@ def test_options_trend_breakout_and_l2_obi_wall_guard() -> None:
         BookSnapshot(
             "DELTA_PERP:BTCUSD",
             t0 + 23 * 900_000,
-            bid_prices=[48_550.0],
-            bid_qtys=[750],
-            ask_prices=[48_551.0],
-            ask_qtys=[250],
+            bid_prices=(48_550.0,),
+            bid_qtys=(750,),
+            ask_prices=(48_551.0,),
+            ask_qtys=(250,),
         )
     )
     strat.on_tick(
@@ -1951,8 +1952,10 @@ def test_sl_safe_isolated_leverage_margin_and_live_sync(tmp_path: Path) -> None:
     gate = RiskGate(initial_capital=50_000.0)
     snap = gate.snapshot(book2.all_positions())
     expected_mgn = round(pos.entry_price * pos.qty * pos.contract_value * 85.0 * 0.101, 2)
-    assert abs(snap["used_margin"] - expected_mgn) < 1.0
-    assert abs(snap["leverage_multiple"] - round(1.0 / 0.101, 1)) <= 0.1
+    used_mgn = snap["used_margin"]
+    lev_mult = snap["leverage_multiple"]
+    assert isinstance(used_mgn, (int, float)) and abs(used_mgn - expected_mgn) < 1.0
+    assert isinstance(lev_mult, (int, float)) and abs(lev_mult - round(1.0 / 0.101, 1)) <= 0.1
     assert snap["max_leverage_multiple"] == 20.0
 
     # 6) DeltaLiveMirror sets and caches per-product isolated leverage before placing live futures orders
@@ -2134,7 +2137,13 @@ def test_dashboard_restart_is_guarded_and_idempotent(tmp_path: Path) -> None:
     for handler in (None, restart):
         client = TestClient(create_app(store, plugins_dir=tmp_path, command_handler=handler))
         boot = client.get("/api/boot").json()
-        headers = {"X-Crypto-CSRF": boot["csrf_token"]}
+        assert "csrf_token" not in boot
+        import re as _re
+
+        m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+        assert m_csrf is not None
+        csrf_tok = m_csrf.group(1)
+        headers = {"X-Crypto-CSRF": csrf_tok}
         url = "/api/control/restart"
         assert client.post(url).status_code == 403
         if handler is None:
@@ -2152,15 +2161,19 @@ def test_public_ticker_batch_and_channels() -> None:
     from feed.delta_ws import DeltaFeed, expand_delta_frame
 
     payload = DeltaFeed(EventBus()).build_subscribe_payload(["BTCUSD"])
-    assert [ch["name"] for ch in payload["payload"]["channels"]] == ["ticker", "ob_l2"]
+    assert [ch["name"] for ch in payload["payload"]["channels"]] == ["ticker", "ob_l2", "all_trades"]
     stamp = now_ms()
-    rows = expand_delta_frame({
-        "type": "ticker", "ts": stamp * 1000, "sp": "50001",
-        "d": [
-            {"s": "BTCUSD", "ohlc": [1, 2, 3, 50000], "q": [50001, 1, 49999, 2], "oi": [42, 3]},
-            {"s": "ETHUSD", "m": "1500", "g": [0.2, 0.1, 0, -1, 2], "qiv": [1, 2, 3]},
-        ],
-    })
+    rows = expand_delta_frame(
+        {
+            "type": "ticker",
+            "ts": stamp * 1000,
+            "sp": "50001",
+            "d": [
+                {"s": "BTCUSD", "ohlc": [1, 2, 3, 50000], "q": [50001, 1, 49999, 2], "oi": [42, 3]},
+                {"s": "ETHUSD", "m": "1500", "g": [0.2, 0.1, 0, -1, 2], "qiv": [1, 2, 3]},
+            ],
+        }
+    )
     mapping = {"BTCUSD": "BTC", "ETHUSD": "ETH"}
     btc, eth = [parse_delta_message(row, mapping)[0] for row in rows]
     assert btc and (btc.ts_ms, btc.ltp, btc.bid, btc.ask, btc.oi) == (stamp, 50000, 49999, 50001, 42)

@@ -236,6 +236,19 @@ class DynamicPluginManager:
                 t_path = toml_candidate if toml_candidate.is_file() else None
                 found[stem] = (entry, t_path, _file_mtime_ns(entry, t_path))
 
+        # Discover standalone TOML manifests backed by shared _engines.py
+        engines_path = self.plugins_dir / "_engines.py"
+        if not engines_path.is_file():
+            engines_path = Path(__file__).resolve().parent / "plugins" / "_engines.py"
+        if engines_path.is_file():
+            for entry in sorted(self.plugins_dir.iterdir()):
+                name = entry.name
+                if name.startswith("_") or name.startswith(".") or not entry.is_file() or entry.suffix != ".toml":
+                    continue
+                stem = entry.stem
+                if stem not in found:
+                    found[stem] = (engines_path, entry, _file_mtime_ns(engines_path, entry))
+
         return found
 
     def _drain_or_unregister(
@@ -298,6 +311,7 @@ class DynamicPluginManager:
         unregistered: list[str] = []
         errors: dict[str, str] = {}
         seen_sids: set[str] = set()
+        shared_mod_cache: dict[tuple[str, int], Any] = {}
 
         for key, (py_path, toml_path, mtime_ns) in disk_entries.items():
             try:
@@ -365,10 +379,34 @@ class DynamicPluginManager:
                 continue
 
             try:
-                module = preloaded_mod or _load_module_from_path(py_path, f"{sid}_{mtime_ns}")
+                if preloaded_mod is not None:
+                    module = preloaded_mod
+                elif py_path.name == "_engines.py":
+                    eng_key = (str(py_path), py_path.stat().st_mtime_ns)
+                    module = shared_mod_cache.get(eng_key)
+                    if module is None:
+                        module = _load_module_from_path(py_path, f"_engines_{eng_key[1]}")
+                        shared_mod_cache[eng_key] = module
+                else:
+                    module = _load_module_from_path(py_path, f"{sid}_{mtime_ns}")
                 cls = _resolve_strategy_class(module, manifest.entry_class)
                 strategy_obj = _instantiate_strategy(cls, manifest, binding, manifest.params, manifest.exit_plan)
-                if self.registry.get(sid) is not None:
+                old_obj = self.registry.get(sid)
+                if old_obj is not None:
+                    # FIX-30: Preserve warmed candle history across hot-reload when timeframe matches
+                    old_candles = getattr(old_obj, "_candles", None)
+                    new_candles = getattr(strategy_obj, "_candles", None)
+                    if (
+                        old_candles is not None
+                        and new_candles is not None
+                        and getattr(old_obj, "timeframe_sec", None)
+                        == getattr(strategy_obj, "timeframe_sec", None)
+                    ):
+                        try:
+                            new_candles.clear()
+                            new_candles.extend(old_candles)
+                        except Exception:
+                            pass
                     self.registry.unregister(sid)
                     self.registry.register(strategy_obj, enabled=True)
                     reloaded.append(sid)
@@ -385,6 +423,12 @@ class DynamicPluginManager:
                 )
             except Exception as exc:
                 errors[sid] = str(exc)
+                # FIX-29: Never leave a stale strategy actively running when its hot-reload fails
+                if self.registry.get(sid) is not None:
+                    if self._has_open_position(sid):
+                        self.registry.set_enabled(sid, False)
+                    else:
+                        self.registry.unregister(sid)
                 self._records[sid] = CartridgeRecord(
                     strategy_id=sid,
                     manifest=manifest,

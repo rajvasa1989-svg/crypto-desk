@@ -1,7 +1,7 @@
 strategy_id = "btc_opt_trend_breakout"
 underlying = "BTC"
 instrument_type = "OPTIONS"
-entry_class = "StrategyImpl"
+entry_class = "OptionsTrendBreakoutStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "ATM"

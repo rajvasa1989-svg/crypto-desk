@@ -359,7 +359,8 @@ class DeltaProductResolver:
             ).upper()
             if ctype in {"call_options", "put_options"} and underlying_raw in OPTIONS_ENABLED_UNDERLYINGS:
                 opt_type = "CE" if ctype == "call_options" else "PE"
-                ps = row.get("product_specs") if isinstance(row.get("product_specs"), dict) else {}
+                raw_ps = row.get("product_specs")
+                ps: dict[str, Any] = raw_ps if isinstance(raw_ps, dict) else {}
                 spec = ContractSpec(
                     instrument_key=f"DELTA_OPT:{sym}",
                     exchange="DELTA_INDIA",
@@ -409,7 +410,8 @@ class DeltaProductResolver:
                 break
 
         if matched is not None:
-            ps = matched.get("product_specs") if isinstance(matched.get("product_specs"), dict) else {}
+            raw_ps = matched.get("product_specs")
+            ps: dict[str, Any] = raw_ps if isinstance(raw_ps, dict) else {}
             spec = ContractSpec(
                 instrument_key=f"DELTA_PERP:{matched_sym}",
                 exchange="DELTA_INDIA",

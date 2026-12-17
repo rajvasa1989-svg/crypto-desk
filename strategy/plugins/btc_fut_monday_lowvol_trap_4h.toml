@@ -1,7 +1,7 @@
 strategy_id = "btc_fut_monday_lowvol_trap_4h"
 underlying = "BTC"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesMondayLowVolTrapStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

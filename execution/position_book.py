@@ -9,6 +9,22 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import msgspec
+
+from config import (
+    DEFAULT_FUTURES_MIN_MARGIN_PCT,
+    DEFAULT_MAINTENANCE_MARGIN_PCT,
+    DEFAULT_USD_INR_RATE,
+)
+from core.models import ContractSpec, ExitPlan, Order, Position, Signal, Trade
+from core.store import DeskStore
+from core.utils import compute_isolated_margin_pct
+from execution.paper_broker import (
+    compute_funding_payment_inr,
+    compute_liquidation_price,
+    compute_vda_tds_inr,
+)
+
 _OPT_SYMBOL_RE = re.compile(r"(?:^|:)([CP])-([A-Z0-9]+)-([0-9]+(?:\.[0-9]+)?)-(\d{6})$")
 DEFAULT_OPTION_MAX_HOLD_MIN = 1440.0
 
@@ -29,22 +45,6 @@ def parse_option_contract_parts(instrument_key: str) -> tuple[str, str, float, i
     except (ValueError, OverflowError):
         return None
     return opt_type, underlying, strike, exp_ts_ms
-
-import msgspec
-
-from config import (
-    DEFAULT_FUTURES_MIN_MARGIN_PCT,
-    DEFAULT_MAINTENANCE_MARGIN_PCT,
-    DEFAULT_USD_INR_RATE,
-)
-from core.models import ContractSpec, ExitPlan, Order, Position, Signal, Trade
-from core.store import DeskStore
-from core.utils import compute_isolated_margin_pct
-from execution.paper_broker import (
-    compute_funding_payment_inr,
-    compute_liquidation_price,
-    compute_vda_tds_inr,
-)
 
 
 class PositionBook:
@@ -160,7 +160,12 @@ class PositionBook:
                 stop_px = round(entry_px * (1.0 + ep.sl_pct), 6)
                 target_px = round(entry_px * (1.0 - ep.target_pct), 6)
 
-        cv = spec.contract_value if spec is not None else 1.0
+        if spec is None or float(spec.contract_value) <= 0.0:
+            raise ValueError(
+                f"Missing or invalid ContractSpec for {order.instrument_key}; "
+                "cannot open position without verified contract_value"
+            )
+        cv = float(spec.contract_value)
         eff_mm_pct = max(
             self.maintenance_margin_pct,
             spec.maintenance_margin_pct if spec is not None else 0.0,

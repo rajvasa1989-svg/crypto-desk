@@ -1,24 +1,42 @@
-"""Layer 1: Canonical utilities (tick rounding, atomic writes, Numba depth sweep, logging)."""
+"""Layer 1: Canonical utilities (tick rounding, atomic writes, locks, dotenv)."""
 
 from __future__ import annotations
 
 import fcntl
-import json
-import logging
 import math
 import os
 import re
 import tempfile
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO
-
-import numpy as np
-from numba import njit
+from typing import IO, Any
 
 from config import DEFAULT_FUTURES_MIN_MARGIN_PCT
 
 _DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def to_finite_float(val: Any, default: float = 0.0) -> float:
+    """Convert value to a finite float, rejecting booleans, NaN, and Inf."""
+    if isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def to_finite_int(val: Any, default: int = 0) -> int:
+    """Convert value to an int via finite float, rejecting booleans, NaN, and Inf."""
+    if isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+        if not math.isfinite(out):
+            return default
+        return int(out)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def compute_isolated_margin_pct(
@@ -84,47 +102,6 @@ def atomic_write_text(target: Path, content: str, encoding: str = "utf-8") -> No
         raise
 
 
-@njit(cache=False)
-def numba_sweep_depth(
-    prices: np.ndarray,
-    qtys: np.ndarray,
-    target_qty: int,
-) -> tuple[float, int]:
-    """Simulate sweeping an order book side for target_qty; returns (vwap, filled_qty)."""
-    if target_qty <= 0 or len(prices) == 0:
-        return 0.0, 0
-    remaining = target_qty
-    filled = 0
-    notional = 0.0
-    n = min(len(prices), len(qtys))
-    for i in range(n):
-        avail = int(qtys[i])
-        if avail <= 0:
-            continue
-        take = avail if avail < remaining else remaining
-        notional += float(prices[i]) * take
-        filled += take
-        remaining -= take
-        if remaining <= 0:
-            break
-    if filled == 0:
-        return 0.0, 0
-    return notional / filled, filled
-
-
-class _JsonLogFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        payload = {
-            "ts": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
-            "level": record.levelname,
-            "logger": record.name,
-            "msg": record.getMessage(),
-        }
-        if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False)
-
-
 def acquire_exclusive_lock(lock_path: Path, *, record_pid: bool = False) -> IO[str]:
     """Acquire a non-blocking exclusive fcntl lock on `lock_path` and optionally record PID."""
     path = Path(lock_path)
@@ -141,19 +118,6 @@ def acquire_exclusive_lock(lock_path: Path, *, record_pid: bool = False) -> IO[s
         handle.write(f"{os.getpid()}\n")
         handle.flush()
     return handle
-
-
-def setup_logger(name: str, level: str | None = None) -> logging.Logger:
-    """Create or retrieve a structured JSON logger."""
-    logger = logging.getLogger(name)
-    resolved = getattr(logging, (level or "INFO").upper(), logging.INFO)
-    logger.setLevel(resolved)
-    if not logger.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(_JsonLogFormatter())
-        logger.addHandler(handler)
-        logger.propagate = False
-    return logger
 
 
 def upsert_dotenv_key(env_path: Path, key: str, value: str) -> None:

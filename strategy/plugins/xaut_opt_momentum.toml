@@ -1,7 +1,7 @@
 strategy_id = "xaut_opt_momentum"
 underlying = "XAUT"
 instrument_type = "OPTIONS"
-entry_class = "StrategyImpl"
+entry_class = "OptionsDirectionalMomentumStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "ATM"

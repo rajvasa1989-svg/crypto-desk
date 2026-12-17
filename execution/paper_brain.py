@@ -323,10 +323,11 @@ def replay_position_profit_lock(
         cur_fx = float(t["fx"])
         cur_action = str(t.get("action") or "")
 
+        # FIX-39: Validate quantity transition against cur_action (not previous tick's action)
         if (
             qty <= 0
-            or (action == "PARTIAL_EXIT" and qty >= prev_qty)
-            or (action not in {"", "PARTIAL_EXIT"} and qty != prev_qty)
+            or (cur_action == "PARTIAL_EXIT" and qty >= prev_qty)
+            or (cur_action not in {"", "PARTIAL_EXIT"} and qty != prev_qty)
             or action == "EXIT"
         ):
             clean = False
@@ -397,9 +398,10 @@ class PaperBrain:
     MAX_TICKS: int = 1_000_000
     TRIM_BATCH: int = 10_000
 
-    def __init__(self, store: DeskStore, *, usd_inr_rate: float = 85.0) -> None:
+    def __init__(self, store: DeskStore, *, usd_inr_rate: float = 85.0, spec_resolver: Any = None) -> None:
         self.store = store
         self.usd_inr_rate = float(usd_inr_rate)
+        self._spec_resolver = spec_resolver
         self.enabled: bool = True
         self._predictor = ObservationOutcomeModel()
         self._models: dict[str, StrategyBrainPlan] = {}
@@ -714,11 +716,29 @@ class PaperBrain:
                 if not entry_rows:
                     continue
                 entry_obj = json.loads(str(entry_rows[0]["data"]))
+                p_meta = entry_obj.get("p") or {}
+                ikey = str(p_meta.get("instrument_key") or "")
+                spec_obj = self._spec_resolver(ikey) if (self._spec_resolver is not None and ikey) else None
+                if spec_obj is None and p_meta.get("underlying"):
+                    u_sym = str(p_meta.get("underlying") or "").upper()
+                    itype = str(p_meta.get("instrument_type") or "FUTURES").upper()
+                    cv_val = float(p_meta.get("contract_value") or 0.001)
+                    spec_obj = ContractSpec(
+                        instrument_key=ikey or f"DELTA:{u_sym}USD",
+                        trading_symbol=f"{u_sym}USD",
+                        exchange="DELTA",
+                        instrument_type=itype,
+                        underlying=u_sym,
+                        lot_size=1,
+                        tick_size=0.01,
+                        contract_value=cv_val,
+                    )
                 trial = replay_position_profit_lock(
                     entry_obj,
                     self.get_ticks(pid),
                     row,
                     partials_by_pid.get(pid, []),
+                    spec=spec_obj,
                 )
                 self.store.execute(
                     "INSERT OR REPLACE INTO brain_trials (id, ts, data) VALUES (?, ?, ?)",

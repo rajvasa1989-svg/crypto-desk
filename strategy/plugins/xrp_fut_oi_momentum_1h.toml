@@ -1,7 +1,7 @@
 strategy_id = "xrp_fut_oi_momentum_1h"
 underlying = "XRP"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesOIMomentumBuildStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

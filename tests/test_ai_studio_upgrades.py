@@ -415,7 +415,17 @@ def test_position_book_regime_profit_floor_is_monotonic(tmp_path: Path) -> None:
         status="FILLED",
         charges=5.0,
     )
-    pos = pb.open_position(sig, order)
+    from core.models import ContractSpec
+
+    _spec = ContractSpec(
+        instrument_key="DELTA_INDIA:BTCUSD",
+        exchange="DELTA_INDIA",
+        underlying="BTC",
+        trading_symbol="BTCUSD",
+        instrument_type="FUTURES",
+        contract_value=0.001,
+    )
+    pos = pb.open_position(sig, order, spec=_spec)
     pb.mark_to_market("DELTA_INDIA:BTCUSD", 104.0, 1_700_000_010_000)
     new_stop = apply_regime_profit_floor(
         side="BUY",
@@ -511,6 +521,7 @@ def test_thesis_arbitrator_and_staged_trade_manager() -> None:
         for i in range(40)
     ]
     regime = analyze_market_regime(candles)
+    assert regime is not None
     assert regime.regime in {"TRENDING_EXPANSION", "VOLATILITY_COMPRESSION", "CHOP_MEAN_REVERTING", "PARABOLIC_CLIMAX"}
     assert compute_regime_profit_retention_ratio(regime) == 0.40
     assert compute_regime_profit_retention_ratio(None) == 0.50
@@ -677,9 +688,7 @@ def test_shadow_condor_daemon_loop_and_persistence(tmp_path: Path) -> None:
     q3 = parse_delta_option_ticker(
         "C-BTC-102000-151123", _raw_row("C-BTC-102000-151123", 310.0, 315.0, 0.22), now_ms=now
     )
-    q4 = parse_delta_option_ticker(
-        "C-BTC-104000-151123", _raw_row("C-BTC-104000-151123", 75.0, 80.0, 0.08), now_ms=now
-    )
+    q4 = parse_delta_option_ticker("C-BTC-104000-151123", _raw_row("C-BTC-104000-151123", 75.0, 80.0, 0.08), now_ms=now)
     assert q1 is not None and q2 is not None and q3 is not None and q4 is not None
     quotes = [replace(q, expiry_ms=exp_ms) for q in (q1, q2, q3, q4)]
 

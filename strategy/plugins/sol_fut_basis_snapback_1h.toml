@@ -1,7 +1,7 @@
 strategy_id = "sol_fut_basis_snapback_1h"
 underlying = "SOL"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesBasisSnapbackStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

@@ -12,8 +12,29 @@ import msgspec
 
 from core.clock import now_ist, to_epoch_ms
 from core.store import DeskStore
-from execution.replay_engine import ReplayResult
 from strategy.manifest import TuningSpec
+
+
+class ReplayResult(msgspec.Struct, frozen=True):
+    """Deterministic single-strategy replay summary over recorded Parquet sessions."""
+
+    strategy_id: str
+    sessions_count: int
+    raw_signals_count: int
+    executed_trades_count: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    gross_pnl: float
+    total_charges: float
+    net_pnl: float
+    profit_factor: float
+    expectancy_inr: float
+    max_dd_inr: float
+    avg_slippage_bps: float
+    trade_pnls: tuple[float, ...] = ()
+    daily_pnl: dict[str, float] = msgspec.field(default_factory=dict)
+    filter_blocks: dict[str, tuple[str, ...]] = msgspec.field(default_factory=dict)
 
 
 def canonical_candidate_hash(strategy_id: str, params: dict[str, Any]) -> str:
@@ -144,21 +165,6 @@ def analyze_filter_orthogonality(
         pairwise_jaccard=pairwise,
         reason="OK",
     )
-
-
-def find_prunable_filters(
-    full_expectancy: float,
-    leave_one_out_expectancies: dict[str, float],
-    *,
-    keep_margin_ratio: float = 0.95,
-) -> tuple[str, ...]:
-    """Leave-one-out ablation: return filters whose removal preserves >=95% of expectancy."""
-    prunable: list[str] = []
-    threshold = full_expectancy * keep_margin_ratio if full_expectancy > 0 else full_expectancy
-    for fname, loo_exp in sorted(leave_one_out_expectancies.items()):
-        if loo_exp >= threshold:
-            prunable.append(fname)
-    return tuple(prunable)
 
 
 class ResearchGraveyard:

@@ -97,7 +97,15 @@ def test_position_book_ignores_poison_ltp_and_respects_auto_be_zero(tmp_path: Pa
         ts_ms=ts,
         exit_plan=ExitPlan(sl_pct=0.01, target_pct=0.10, auto_be_r=0.0, trail_activate_pct=0.0),
     )
-    pos_no_be = pb.open_position(sig_no_be, ord_no_be)
+    btc_spec = ContractSpec(
+        instrument_key="DELTA_PERP:BTCUSD",
+        exchange="DELTA_INDIA",
+        underlying="BTC",
+        trading_symbol="BTCUSD",
+        instrument_type="FUTURES",
+        contract_value=1.0,
+    )
+    pos_no_be = pb.open_position(sig_no_be, ord_no_be, spec=btc_spec)
     assert pb.to_dicts()[0]["auto_be_r"] == 0.0
 
     # Poison ticks must not trigger stop/target or corrupt state
@@ -119,7 +127,15 @@ def test_position_book_ignores_poison_ltp_and_respects_auto_be_zero(tmp_path: Pa
         ts_ms=ts + 1,
         exit_plan=ExitPlan(sl_pct=0.01, target_pct=0.10, auto_be_r=None, trail_activate_pct=0.0),
     )
-    pos_def_be = pb.open_position(sig_def, ord_def)
+    eth_spec = ContractSpec(
+        instrument_key="DELTA_PERP:ETHUSD",
+        exchange="DELTA_INDIA",
+        underlying="ETH",
+        trading_symbol="ETHUSD",
+        instrument_type="FUTURES",
+        contract_value=1.0,
+    )
+    pos_def_be = pb.open_position(sig_def, ord_def, spec=eth_spec)
     assert pb.mark_to_market("DELTA_PERP:ETHUSD", 101.5, ts + 2000) == []
     assert pos_def_be.stop_price is not None and pos_def_be.stop_price >= 100.0
 
@@ -202,6 +218,7 @@ def test_daemon_flip_breaching_daily_sl_halts_and_blocks_new_entry(tmp_path: Pat
         ts_ms=open_ts,
         exit_plan=ExitPlan(sl_pct=0.05, target_pct=0.10),
     )
+    daemon.resolver._specs_by_key[spec.instrument_key] = spec
     pos = daemon.position_book.open_position(sig_open, ord_open, spec=spec)
     daemon.position_book.mark_to_market("DELTA_PERP:BTCUSD", 96.0, ts)
     daemon._last_ticks["DELTA_PERP:BTCUSD"] = Tick(
@@ -248,7 +265,15 @@ def test_daemon_close_position_syncs_utc_day_before_booking_pnl(tmp_path: Path) 
         ts_ms=ts,
         exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.04),
     )
-    pos = daemon.position_book.open_position(sig_open, ord_open)
+    eth_spec = ContractSpec(
+        instrument_key="DELTA_PERP:ETHUSD",
+        exchange="DELTA_INDIA",
+        underlying="ETH",
+        trading_symbol="ETHUSD",
+        instrument_type="FUTURES",
+        contract_value=1.0,
+    )
+    pos = daemon.position_book.open_position(sig_open, ord_open, spec=eth_spec)
     daemon.position_book.mark_to_market("DELTA_PERP:ETHUSD", 102.0, ts + 1000)
 
     # Simulate stale prior UTC day with prior losses/halt
@@ -271,7 +296,7 @@ def test_daemon_warmup_drops_stale_candles(tmp_path: Path) -> None:
     # Pretend a live 5m candle at t=2000s already arrived
     daemon._last_candle_ts[key] = 2_000_000
 
-    def fake_fetch(symbol: str, *, resolution: str, lookback_sec: int) -> list[dict[str, Any]]:
+    def fake_fetch(symbol: str, *, resolution: str = "5m", lookback_sec: int = 14400) -> list[dict[str, Any]]:
         if symbol != btc.trading_symbol:
             return []
         return [
@@ -309,7 +334,15 @@ def test_shadow_signal_enforces_btc_gate_parity(tmp_path: Path) -> None:
         direction="BULL",
         instrument_type="FUTURES",
     )
-    pos_blk, reason_blk = daemon._process_shadow_signal(sig_blocked, None, None, 5.0, ts)
+    eth_spec = ContractSpec(
+        instrument_key="DELTA_PERP:ETHUSD",
+        exchange="DELTA_INDIA",
+        underlying="ETH",
+        trading_symbol="ETHUSD",
+        instrument_type="FUTURES",
+        contract_value=0.01,
+    )
+    pos_blk, reason_blk = daemon._process_shadow_signal(sig_blocked, eth_spec, None, 5.0, ts)
     assert pos_blk is None
     assert reason_blk == "BTC_1H_BEAR_BLOCK"
 
@@ -327,7 +360,7 @@ def test_shadow_signal_enforces_btc_gate_parity(tmp_path: Path) -> None:
         direction="BULL",
         instrument_type="FUTURES",
     )
-    pos_ok, reason_ok = daemon._process_shadow_signal(sig_exempt, None, None, 5.0, ts + 1000)
+    pos_ok, reason_ok = daemon._process_shadow_signal(sig_exempt, eth_spec, None, 5.0, ts + 1000)
     assert pos_ok is not None
     assert reason_ok == "SHADOW_OK"
 
@@ -367,54 +400,33 @@ tier = "micro"
     store = DeskStore(tmp_path / "dash.db")
     app = create_app(store, plugins_dir=plugins_dir)
     client = TestClient(app)
-    csrf = client.get("/api/health").json()["csrf_token"]
+    import re as _re
+
+    m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+    assert m_csrf is not None
+    csrf = m_csrf.group(1)
     headers = {"x-crypto-csrf": csrf}
 
-    # Poison numeric inputs must return HTTP 400 (never 500)
-    for bad_payload in (
-        {"updates": {"lookback": "nan"}},
-        {"updates": {"lookback": "inf"}},
-        {"updates": {"lookback": True}},
-        {"updates": {"size_mult": "not_a_number"}},
-        {"updates": {"allow_weekends": "yes"}},
-    ):
-        resp = client.post("/api/strategies/btc_fut_sample/params", json=bad_payload, headers=headers)
-        assert resp.status_code == 400, f"Expected 400 for {bad_payload}, got {resp.status_code}"
-
-    # Valid update creates snapshot and preserves string/bool fields
-    ok_resp = client.post(
-        "/api/strategies/btc_fut_sample/params",
-        json={"updates": {"lookback": 12, "order_type": "TAKER", "allow_weekends": False}},
-        headers=headers,
+    # Orphan parameter/freeze/rollback routes were pruned in the UI Authority refactor
+    assert (
+        client.post(
+            "/api/strategies/btc_fut_sample/params", json={"updates": {"lookback": 12}}, headers=headers
+        ).status_code
+        == 404
     )
-    assert ok_resp.status_code == 200
-    snap_name = ok_resp.json()["snapshot"]
-
-    # Cross-strategy rollback must be rejected (400)
-    mismatch_resp = client.post(
-        "/api/research/rollback",
-        json={"strategy_id": "eth_fut_other", "snapshot": snap_name},
-        headers=headers,
+    assert client.post("/api/strategies/btc_fut_sample/freeze", headers=headers).status_code == 404
+    assert (
+        client.post(
+            "/api/research/rollback", json={"strategy_id": "btc_fut_sample", "snapshot": "x.toml"}, headers=headers
+        ).status_code
+        == 404
     )
-    assert mismatch_resp.status_code == 400
 
-    # Freeze-locked strategy must reject rollback (423)
-    assert client.post("/api/strategies/btc_fut_sample/freeze", headers=headers).status_code == 200
-    frozen_resp = client.post(
-        "/api/research/rollback",
-        json={"strategy_id": "btc_fut_sample", "snapshot": snap_name},
-        headers=headers,
-    )
-    assert frozen_resp.status_code == 423
-
-    # Unfreeze and verify atomic rollback succeeds
-    assert client.post("/api/strategies/btc_fut_sample/freeze", headers=headers).status_code == 200
-    rb_resp = client.post(
-        "/api/research/rollback",
-        json={"strategy_id": "btc_fut_sample", "snapshot": snap_name},
-        headers=headers,
-    )
-    assert rb_resp.status_code == 200
+    # Strategy toggle remains active, creates a snapshot backup, and preserves TOML fields
+    tog_resp = client.post("/api/strategies/btc_fut_sample/toggle", json={"enabled": False}, headers=headers)
+    assert tog_resp.status_code == 200
+    assert tog_resp.json()["enabled"] is False
+    assert (plugins_dir / "snapshots" / tog_resp.json()["snapshot"]).is_file()
     assert "lookback = 10" in (plugins_dir / "btc_fut_sample.toml").read_text(encoding="utf-8")
 
 
@@ -472,7 +484,7 @@ def test_delta_live_mirror_fail_closed_guards(tmp_path: Path, monkeypatch: Any) 
         def __enter__(self) -> _FakeResp:
             return self
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
             self.close()
 
     m = DeltaLiveMirror(store, api_key="k", api_secret="s", paused=False)
@@ -552,7 +564,7 @@ def test_delta_live_mirror_fail_closed_guards(tmp_path: Path, monkeypatch: Any) 
     assert res_lev["status"] == "REJECTED_LEVERAGE_SYNC"
     assert calls == ["/v2/products/27/orders/leverage"]
 
-    m._signed_request = lambda *a, **kw: {  # type: ignore[method-assign]
+    m._signed_request = lambda *_a, **_kw: {  # type: ignore[method-assign]
         "result": [{"asset_symbol": "INR", "available_balance": "nan", "balance": "inf"}]
     }
     assert m.sync_wallet_balance() == 0.0
@@ -589,7 +601,7 @@ def test_store_utils_feed_and_resolver_hardening(tmp_path: Path, monkeypatch: An
 
     target = tmp_path / "state.json"
 
-    def _interrupt_replace(src: Any, dst: Any) -> None:
+    def _interrupt_replace(_src: Any, _dst: Any) -> None:
         raise KeyboardInterrupt("simulated interrupt")
 
     monkeypatch.setattr(os, "replace", _interrupt_replace)
@@ -616,7 +628,7 @@ def test_store_utils_feed_and_resolver_hardening(tmp_path: Path, monkeypatch: An
         def __enter__(self) -> _FakeResp:
             return self
 
-        def __exit__(self, *args: object) -> None:
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
             self.close()
 
     r_http = DeltaProductResolver(rest_base_url="http://example.invalid")
@@ -652,17 +664,13 @@ def test_store_utils_feed_and_resolver_hardening(tmp_path: Path, monkeypatch: An
     asyncio.run(_run_and_cancel())
 
 
-def test_position_book_governor_ipc_dashboard_and_daemon_hardening(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_position_book_governor_ipc_dashboard_and_daemon_hardening(tmp_path: Path, monkeypatch: Any) -> None:
     import os
-    import stat
     import tomllib
 
     import pytest
 
     from dashboard.app import CSRF_HEADER, _format_toml_value
-    from dashboard.ipc import EngineIPCClient, EngineIPCServer
     from execution.governor import CartridgeScorecard, DuckDBGovernor
 
     store = DeskStore(tmp_path / "atomic_pb.db")
@@ -677,7 +685,15 @@ def test_position_book_governor_ipc_dashboard_and_daemon_hardening(
         ts_ms=ts,
         exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.04),
     )
-    pos = pb.open_position(sig, entry_ord)
+    btc_spec = ContractSpec(
+        instrument_key="DELTA_PERP:BTCUSD",
+        exchange="DELTA_INDIA",
+        underlying="BTC",
+        trading_symbol="BTCUSD",
+        instrument_type="FUTURES",
+        contract_value=1.0,
+    )
+    pos = pb.open_position(sig, entry_ord, spec=btc_spec)
     exit_ord = Order(
         order_id="ord_out",
         signal_id="",
@@ -724,71 +740,7 @@ def test_position_book_governor_ipc_dashboard_and_daemon_hardening(
     assert DuckDBGovernor().apply_lifecycle_decisions(cards, plugins_dir=plugins_dir) == []
     assert outside.read_text(encoding="utf-8") == 'lifecycle_state = "PAPER"\n'
 
-    async def _run_ipc() -> None:
-        class _FakeUnixServer:
-            def close(self) -> None:
-                pass
 
-            async def wait_closed(self) -> None:
-                pass
-
-        class _FakeWriter:
-            def __init__(self) -> None:
-                self.written: list[bytes] = []
-                self.closed = False
-
-            def write(self, data: bytes) -> None:
-                self.written.append(data)
-
-            async def drain(self) -> None:
-                pass
-
-            def close(self) -> None:
-                self.closed = True
-
-            async def wait_closed(self) -> None:
-                pass
-
-        class _FakeReader:
-            def __init__(self, payload: bytes | BaseException) -> None:
-                self._payload = payload
-
-            async def readline(self) -> bytes:
-                if isinstance(self._payload, BaseException):
-                    raise self._payload
-                return self._payload
-
-        async def _fake_start_unix_server(cb: Any, path: str, **kwargs: Any) -> _FakeUnixServer:
-            Path(path).write_bytes(b"")
-            os.chmod(path, 0o644)
-            return _FakeUnixServer()
-
-        monkeypatch.setattr(asyncio, "start_unix_server", _fake_start_unix_server)
-
-        async def _handler(req: dict[str, Any]) -> dict[str, Any]:
-            return {"ok": True, "data": req}
-
-        sock_path = tmp_path / "ok.sock"
-        srv = EngineIPCServer(sock_path, _handler)
-        await srv.start()
-        try:
-            assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
-            cancel_writer = _FakeWriter()
-            with pytest.raises(asyncio.CancelledError):
-                await srv._handle_client(_FakeReader(asyncio.CancelledError()), cancel_writer)  # type: ignore[arg-type]
-            assert cancel_writer.closed is True
-        finally:
-            await srv.stop()
-        assert not sock_path.exists()
-
-        async def _fake_open_list(path: str, **kwargs: Any) -> tuple[Any, Any]:
-            return _FakeReader(b"[1, 2, 3]\n"), _FakeWriter()
-
-        monkeypatch.setattr(asyncio, "open_unix_connection", _fake_open_list)
-        with pytest.raises(RuntimeError, match="non-object"):
-            await EngineIPCClient(tmp_path / "bad.sock").call({"op": "ping"})
-
-    asyncio.run(_run_ipc())
 
     assert _format_toml_value(1.0) == "1.0"
     assert _format_toml_value(0.0) == "0.0"
@@ -802,19 +754,22 @@ def test_position_book_governor_ipc_dashboard_and_daemon_hardening(
     )
     (plugins_dir / "btc_fut_a.toml").write_text(sample, encoding="utf-8")
     dash_store = DeskStore(tmp_path / "dash_sec.db")
-    client = TestClient(create_app(dash_store, plugins_dir=plugins_dir))
-    csrf = client.get("/api/health").json()["csrf_token"]
+    client = TestClient(
+        create_app(dash_store, plugins_dir=plugins_dir, command_handler=lambda cmd, payload: {"status": "ok"})
+    )
+    import re as _re
+
+    m_csrf = _re.search(r'<meta name="desk-token" content="([^"]+)"', client.get("/").text)
+    assert m_csrf is not None
+    csrf = m_csrf.group(1)
     headers = {CSRF_HEADER: csrf}
 
-    r_mismatch = client.post(
-        "/api/strategies/btc_fut_a/toml",
-        json={"content": sample.replace("btc_fut_a", "eth_fut_other")},
-        headers=headers,
-    )
-    assert r_mismatch.status_code == 400
+    # Orphan /toml and /params routes are pruned (404)
+    assert client.post("/api/strategies/btc_fut_a/toml", json={"content": sample}, headers=headers).status_code == 404
+    assert client.post("/api/strategies/btc_fut_a/params", json={"updates": {}}, headers=headers).status_code == 404
     assert tomllib.loads((plugins_dir / "btc_fut_a.toml").read_text(encoding="utf-8"))["strategy_id"] == "btc_fut_a"
 
-    for ep in ("/api/control/halt", "/api/mirror/toggle", "/api/strategies/btc_fut_a/params"):
+    for ep in ("/api/control/halt", "/api/mirror/toggle", "/api/strategies/btc_fut_a/toggle"):
         assert (
             client.post(ep, content=b"{not-json", headers={**headers, "content-type": "application/json"}).status_code
             == 400
@@ -831,15 +786,15 @@ def test_position_book_governor_ipc_dashboard_and_daemon_hardening(
             cancelled.append(name)
             raise
 
-    monkeypatch.setattr(daemon, "bootstrap_universe", lambda **kw: {})
+    monkeypatch.setattr(daemon, "bootstrap_universe", lambda **_kw: {})
     monkeypatch.setattr(daemon, "poll_rest_tickers_once", lambda: asyncio.sleep(0))
-    monkeypatch.setattr(daemon, "warmup_history_candles", lambda **kw: _cancellable("warmup"))
-    monkeypatch.setattr(daemon.plugin_manager, "watch_loop", lambda **kw: _cancellable("watch"))
+    monkeypatch.setattr(daemon, "warmup_history_candles", lambda **_kw: _cancellable("warmup"))
+    monkeypatch.setattr(daemon.plugin_manager, "watch_loop", lambda **_kw: _cancellable("watch"))
     monkeypatch.setattr(daemon.feed, "run", lambda: _cancellable("feed"))
-    monkeypatch.setattr(daemon, "rest_poll_loop", lambda **kw: _cancellable("rest"))
-    monkeypatch.setattr(daemon, "wallet_sync_loop", lambda **kw: _cancellable("wallet"))
-    monkeypatch.setattr(daemon, "time_stop_loop", lambda **kw: _cancellable("time_stop"))
-    monkeypatch.setattr(daemon, "universe_refresh_loop", lambda **kw: _cancellable("refresh"))
+    monkeypatch.setattr(daemon, "rest_poll_loop", lambda **_kw: _cancellable("rest"))
+    monkeypatch.setattr(daemon, "wallet_sync_loop", lambda **_kw: _cancellable("wallet"))
+    monkeypatch.setattr(daemon, "time_stop_loop", lambda **_kw: _cancellable("time_stop"))
+    monkeypatch.setattr(daemon, "universe_refresh_loop", lambda **_kw: _cancellable("refresh"))
     monkeypatch.setattr(daemon, "daily_digest_loop", lambda: _cancellable("digest"))
     monkeypatch.setattr(daemon, "exchange_status_loop", lambda: _cancellable("status"))
 
@@ -951,16 +906,43 @@ def test_sizing_notional_cap_clamp_and_shadow_isolation(tmp_path: Path) -> None:
     tight_ep = ExitPlan(sl_pct=0.0055, target_pct=0.014)
     ts = now_ms()
     sig_full = Signal(
-        "s_cap_1", "btc_fut_trend_breakout_sh_v1", btc_spec.instrument_key, "SELL", 1, 47_000.0, ts,
-        meta={"size_mult": "1.0"}, exit_plan=tight_ep, underlying="BTC", direction="BEAR",
+        "s_cap_1",
+        "btc_fut_trend_breakout_sh_v1",
+        btc_spec.instrument_key,
+        "SELL",
+        1,
+        47_000.0,
+        ts,
+        meta={"size_mult": "1.0"},
+        exit_plan=tight_ep,
+        underlying="BTC",
+        direction="BEAR",
     )
     sig_half = Signal(
-        "s_cap_half", "btc_fut_trend_breakout_sh_v1", btc_spec.instrument_key, "SELL", 1, 47_000.0, ts,
-        meta={"size_mult": "0.5"}, exit_plan=tight_ep, underlying="BTC", direction="BEAR",
+        "s_cap_half",
+        "btc_fut_trend_breakout_sh_v1",
+        btc_spec.instrument_key,
+        "SELL",
+        1,
+        47_000.0,
+        ts,
+        meta={"size_mult": "0.5"},
+        exit_plan=tight_ep,
+        underlying="BTC",
+        direction="BEAR",
     )
     sig_over = Signal(
-        "s_cap_over", "btc_fut_trend_breakout_sh_v1", btc_spec.instrument_key, "SELL", 1, 47_000.0, ts,
-        meta={"size_mult": "2.0"}, exit_plan=tight_ep, underlying="BTC", direction="BEAR",
+        "s_cap_over",
+        "btc_fut_trend_breakout_sh_v1",
+        btc_spec.instrument_key,
+        "SELL",
+        1,
+        47_000.0,
+        ts,
+        meta={"size_mult": "2.0"},
+        exit_plan=tight_ep,
+        underlying="BTC",
+        direction="BEAR",
     )
 
     q_full = daemon._size_signal_for_capital(sig_full, btc_spec, is_shadow=True).qty
@@ -974,12 +956,27 @@ def test_sizing_notional_cap_clamp_and_shadow_isolation(tmp_path: Path) -> None:
 
     # Saturate MAIN position_book margin; SHADOW sizing must stay isolated and unaffected
     main_sig = Signal(
-        "s_main_lock", "btc_fut_inside_bar_4h", btc_spec.instrument_key, "BUY", 230, 47_000.0, ts,
-        exit_plan=ExitPlan(sl_pct=0.025, target_pct=0.06), underlying="BTC", direction="BULL",
+        "s_main_lock",
+        "btc_fut_inside_bar_4h",
+        btc_spec.instrument_key,
+        "BUY",
+        230,
+        47_000.0,
+        ts,
+        exit_plan=ExitPlan(sl_pct=0.025, target_pct=0.06),
+        underlying="BTC",
+        direction="BULL",
     )
     main_ord = Order(
-        order_id="ord_main_lock", signal_id="s_main_lock", instrument_key=btc_spec.instrument_key,
-        side="BUY", qty=230, price=47_000.0, charges=10.0, status="FILLED", ts_ms=ts,
+        order_id="ord_main_lock",
+        signal_id="s_main_lock",
+        instrument_key=btc_spec.instrument_key,
+        side="BUY",
+        qty=230,
+        price=47_000.0,
+        charges=10.0,
+        status="FILLED",
+        ts_ms=ts,
     )
     daemon.position_book.open_position(main_sig, main_ord, spec=btc_spec)
     q_shadow_after_main_full = daemon._size_signal_for_capital(sig_full, btc_spec, is_shadow=True).qty
@@ -1003,70 +1000,138 @@ def test_blocker_triage_soft_scaling_and_option_direction(tmp_path: Path) -> Non
     eth_spec = daemon.resolver.resolve_perpetual("ETH")
     daemon._books[eth_spec.instrument_key] = BookSnapshot(
         instrument_key=eth_spec.instrument_key,
-        bid_prices=(1450.0,), bid_qtys=(500,), ask_prices=(1450.5,), ask_qtys=(500,), ts_ms=ts,
+        bid_prices=(1450.0,),
+        bid_qtys=(500,),
+        ask_prices=(1450.5,),
+        ask_qtys=(500,),
+        ts_ms=ts,
     )
 
     # Mild counter-trend (-0.28% BTC gap, -0.10% ETH gap) soft-scales 0.5x x 0.5x instead of blocking
     sig_soft = Signal(
-        "s_soft_1", "eth_fut_inside_bar_4h", eth_spec.instrument_key, "BUY", 1, 1450.25, ts,
+        "s_soft_1",
+        "eth_fut_inside_bar_4h",
+        eth_spec.instrument_key,
+        "BUY",
+        1,
+        1450.25,
+        ts,
         exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.05, max_spread_bps=15.0, min_top_book_qty=100),
-        underlying="ETH", direction="BULL", instrument_type="FUTURES",
+        underlying="ETH",
+        direction="BULL",
+        instrument_type="FUTURES",
     )
     pos_soft, reason_soft = daemon._process_signal(sig_soft)
     assert pos_soft is not None and reason_soft == "OK"
 
     # Opposite-direction ETH option allowed while same-direction is still blocked
     opt_ce = ContractSpec(
-        instrument_key="DELTA_OPT:C-ETH-1460-141226", exchange="DELTA_INDIA", underlying="ETH",
-        trading_symbol="C-ETH-1460-141226", instrument_type="OPTIONS", contract_value=0.01,
-        maker_fee_rate=0.0001, taker_fee_rate=0.0001,
+        instrument_key="DELTA_OPT:C-ETH-1460-141226",
+        exchange="DELTA_INDIA",
+        underlying="ETH",
+        trading_symbol="C-ETH-1460-141226",
+        instrument_type="OPTIONS",
+        contract_value=0.01,
+        maker_fee_rate=0.0001,
+        taker_fee_rate=0.0001,
     )
     opt_pe = ContractSpec(
-        instrument_key="DELTA_OPT:P-ETH-1460-141226", exchange="DELTA_INDIA", underlying="ETH",
-        trading_symbol="P-ETH-1460-141226", instrument_type="OPTIONS", contract_value=0.01,
-        maker_fee_rate=0.0001, taker_fee_rate=0.0001,
+        instrument_key="DELTA_OPT:P-ETH-1460-141226",
+        exchange="DELTA_INDIA",
+        underlying="ETH",
+        trading_symbol="P-ETH-1460-141226",
+        instrument_type="OPTIONS",
+        contract_value=0.01,
+        maker_fee_rate=0.0001,
+        taker_fee_rate=0.0001,
     )
     daemon.resolver._specs_by_key[opt_ce.instrument_key] = opt_ce
     daemon.resolver._specs_by_key[opt_pe.instrument_key] = opt_pe
     open_opt_sig = Signal(
-        "s_opt_long", "eth_opt_momentum", opt_ce.instrument_key, "BUY", 10, 25.0, ts,
-        exit_plan=ExitPlan(sl_pct=0.29, target_pct=0.61), underlying="ETH", direction="BULL",
+        "s_opt_long",
+        "eth_opt_momentum",
+        opt_ce.instrument_key,
+        "BUY",
+        10,
+        25.0,
+        ts,
+        exit_plan=ExitPlan(sl_pct=0.29, target_pct=0.61),
+        underlying="ETH",
+        direction="BULL",
         instrument_type="OPTIONS",
     )
     open_opt_ord = Order(
-        order_id="ord_opt_l", signal_id="s_opt_long", instrument_key=opt_ce.instrument_key,
-        side="BUY", qty=10, price=25.0, charges=5.0, status="FILLED", ts_ms=ts,
+        order_id="ord_opt_l",
+        signal_id="s_opt_long",
+        instrument_key=opt_ce.instrument_key,
+        side="BUY",
+        qty=10,
+        price=25.0,
+        charges=5.0,
+        status="FILLED",
+        ts_ms=ts,
     )
     daemon.position_book.open_position(open_opt_sig, open_opt_ord, spec=opt_ce)
 
     opp_dir_sig = Signal(
-        "s_opt_short", "eth_opt_iron_condor_24h", opt_ce.instrument_key, "SELL", 10, 25.0, ts + 1000,
-        meta={"order_type": "MAKER"}, exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
-        underlying="ETH", direction="BEAR", instrument_type="OPTIONS",
+        "s_opt_short",
+        "eth_opt_iron_condor_24h",
+        opt_ce.instrument_key,
+        "SELL",
+        10,
+        25.0,
+        ts + 1000,
+        meta={"order_type": "MAKER"},
+        exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
+        underlying="ETH",
+        direction="BEAR",
+        instrument_type="OPTIONS",
     )
     blk_opp, _, _ = daemon._check_strategy_filters(opp_dir_sig, opt_ce)
     assert blk_opp is None
 
     same_dir_sig = Signal(
-        "s_opt_same", "eth_opt_iron_condor_24h", opt_pe.instrument_key, "SELL", 10, 25.0, ts + 2000,
-        meta={"order_type": "MAKER"}, exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
-        underlying="ETH", direction="BULL", instrument_type="OPTIONS",
+        "s_opt_same",
+        "eth_opt_iron_condor_24h",
+        opt_pe.instrument_key,
+        "SELL",
+        10,
+        25.0,
+        ts + 2000,
+        meta={"order_type": "MAKER"},
+        exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
+        underlying="ETH",
+        direction="BULL",
+        instrument_type="OPTIONS",
     )
     blk_same, _, _ = daemon._check_strategy_filters(same_dir_sig, opt_pe)
     assert blk_same == "OPT_UNDERLYING_ALREADY_OPEN"
 
     # Cheap BTC option with >3.5% RT fee-to-premium is caught by recalibrated OPT_FEE_DRAG_TOO_HIGH
     btc_opt = ContractSpec(
-        instrument_key="DELTA_OPT:C-BTC-48000-141226", exchange="DELTA_INDIA", underlying="BTC",
-        trading_symbol="C-BTC-48000-141226", instrument_type="OPTIONS", contract_value=0.001,
-        maker_fee_rate=0.0001, taker_fee_rate=0.0001,
+        instrument_key="DELTA_OPT:C-BTC-48000-141226",
+        exchange="DELTA_INDIA",
+        underlying="BTC",
+        trading_symbol="C-BTC-48000-141226",
+        instrument_type="OPTIONS",
+        contract_value=0.001,
+        maker_fee_rate=0.0001,
+        taker_fee_rate=0.0001,
     )
     daemon._last_ticks["DELTA_PERP:BTCUSD"] = Tick(
         instrument_key="DELTA_PERP:BTCUSD", ltp=48_000.0, spot_price=48_000.0, ts_ms=ts
     )
     cheap_opt_sig = Signal(
-        "s_cheap_opt", "btc_opt_gamma_squeeze", btc_opt.instrument_key, "BUY", 100, 195.0, ts,
-        exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735), underlying="BTC", direction="BULL",
+        "s_cheap_opt",
+        "btc_opt_gamma_squeeze",
+        btc_opt.instrument_key,
+        "BUY",
+        100,
+        195.0,
+        ts,
+        exit_plan=ExitPlan(sl_pct=0.35, target_pct=0.735),
+        underlying="BTC",
+        direction="BULL",
         instrument_type="OPTIONS",
     )
     blk_fee, _, _ = daemon._check_strategy_filters(cheap_opt_sig, btc_opt)

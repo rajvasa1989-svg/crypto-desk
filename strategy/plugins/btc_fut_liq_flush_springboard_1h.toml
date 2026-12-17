@@ -1,7 +1,7 @@
 strategy_id = "btc_fut_liq_flush_springboard_1h"
 underlying = "BTC"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesLiqFlushSpringboardStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

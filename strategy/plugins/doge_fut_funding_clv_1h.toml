@@ -1,7 +1,7 @@
 strategy_id = "doge_fut_funding_clv_1h"
 underlying = "DOGE"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesFundingCLVFadeStrategy"
 enabled = true
 lifecycle_state = "PAPER"
 strike_spec = "PERP"

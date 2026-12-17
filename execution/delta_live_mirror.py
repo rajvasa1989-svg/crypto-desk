@@ -21,19 +21,10 @@ from typing import Any
 from config import DEFAULT_CAPITAL_POOL, DEFAULT_USD_INR_RATE, DELTA_REST_BASE_URL
 from core.clock import now_ms
 from core.store import DeskStore
+from core.utils import to_finite_float as _finite_float
 
 MAX_MIRROR_RESPONSE_BYTES: int = 8 * 1024 * 1024  # 8 MiB response ceiling
 _VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
-
-
-def _finite_float(val: Any, default: float = 0.0) -> float:
-    if isinstance(val, bool):
-        return default
-    try:
-        out = float(val)
-        return out if math.isfinite(out) else default
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 
 def sign_delta_request(

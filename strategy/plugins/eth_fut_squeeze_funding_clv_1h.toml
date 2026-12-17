@@ -1,7 +1,7 @@
 strategy_id = "eth_fut_squeeze_funding_clv_1h"
 underlying = "ETH"
 instrument_type = "FUTURES"
-entry_class = "StrategyImpl"
+entry_class = "FuturesSqueezeFundingCLVStrategy"
 enabled = true
 lifecycle_state = "SHADOW"
 strike_spec = "PERP"

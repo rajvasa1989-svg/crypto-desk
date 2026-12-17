@@ -35,30 +35,10 @@ def from_epoch_ms(ts_ms: int) -> datetime:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)
 
 
-def from_epoch_ms_utc(ts_ms: int) -> datetime:
-    """Convert epoch milliseconds to a timezone-aware UTC datetime."""
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
-
-
 def utc_day_iso(dt: datetime | None = None) -> str:
     """Return the YYYY-MM-DD UTC trading day used for 24/7 daily P&L/SL rollover."""
     ref = dt.astimezone(UTC) if dt is not None else now_utc()
     return ref.date().isoformat()
-
-
-def epoch_minute_floor(ts_ms: int, timeframe_sec: int) -> int:
-    """Floor an epoch-ms timestamp to the start of its timeframe bucket."""
-    bucket_ms = timeframe_sec * 1000
-    return (ts_ms // bucket_ms) * bucket_ms
-
-
-def is_funding_settlement_window(dt: datetime | None = None, *, window_min: int = 5) -> bool:
-    """Return True within +/- window_min of an 8-hour UTC perpetual funding settlement."""
-    ref = dt.astimezone(UTC) if dt is not None else now_utc()
-    if ref.hour in FUNDING_HOURS_UTC and ref.minute < window_min:
-        return True
-    next_hr = (ref.hour + 1) % 24
-    return next_hr in FUNDING_HOURS_UTC and ref.minute >= (60 - window_min)
 
 
 def is_market_session_window(dt: datetime | None = None) -> bool:

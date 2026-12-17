@@ -1,6 +1,6 @@
 """Offline replay CLI for PaperBrain 1R/50% profit-lock evaluation.
 
-Runs `PaperBrain.run_profit_lock_replay()` against the recorded `brain_entries` and
+Runs `PaperBrain.refresh()` against the recorded `brain_entries` and
 `brain_ticks` tables in `data/crypto_desk.db` and prints the statistical gate result.
 """
 
@@ -10,6 +10,7 @@ import argparse
 import json
 from pathlib import Path
 
+from core.store import DeskStore
 from execution.paper_brain import PaperBrain
 
 
@@ -23,13 +24,20 @@ def run_brain_replay_cli() -> int:
     parser.add_argument("--symbol", default="", help="Optional underlying symbol filter (e.g. BTC).")
     args = parser.parse_args()
 
-    brain = PaperBrain(args.db)
-    try:
-        summary = brain.run_profit_lock_replay(symbol=args.symbol or None)
-        print(json.dumps(summary, indent=2, default=str))
-        return 0
-    finally:
-        brain.close()
+    store = DeskStore(Path(args.db))
+    brain = PaperBrain(store)
+    brain.refresh()
+    summary = brain.snapshot()
+    sym = args.symbol.strip().lower()
+    if sym:
+        summary["models"] = [
+            m for m in summary.get("models", []) if str(m.get("strategy", "")).lower().startswith(f"{sym}_")
+        ]
+        summary["recent_trials"] = [
+            t for t in summary.get("recent_trials", []) if str(t.get("strategy", "")).lower().startswith(f"{sym}_")
+        ]
+    print(json.dumps(summary, indent=2, default=str))
+    return 0
 
 
 if __name__ == "__main__":

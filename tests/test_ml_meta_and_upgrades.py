@@ -88,11 +88,9 @@ def test_chronos_before_lightgbm_import_order_and_subprocess_safety() -> None:
             root = node.module.split(".")[0]
             import_lines.setdefault(root, node.lineno)
 
-    assert "torch" in import_lines
-    assert "chronos" in import_lines
+    assert "torch" not in import_lines
+    assert "chronos" not in import_lines
     assert "lightgbm" in import_lines
-    assert import_lines["torch"] < import_lines["lightgbm"]
-    assert import_lines["chronos"] < import_lines["lightgbm"]
 
     proc = subprocess.run(
         [
@@ -304,16 +302,15 @@ def test_iron_condor_min_dte_hours_2h_before_12utc_settlement() -> None:
         px = 95000.0 + (20.0 if i % 2 == 0 else -20.0)
         strat.on_candle(_ml_test_bar(perp_key, 3600, ts_ok - (25 - i) * 3600_000, px, px + 60.0, px - 60.0, px, 100))
 
-    # 09:59 UTC -> 2.02h before 12:00 UTC settlement -> allowed
+    # FIX-09: naked single-leg short option emission is disabled
     sig = strat.on_candle(_ml_test_bar(perp_key, 3600, ts_ok, 95000.0, 95050.0, 94950.0, 95000.0, 100))
-    assert sig is not None
-    assert sig.side == "SELL"
-    # 10:01 UTC -> 1.98h before 12:00 UTC settlement -> MUST be blocked
+    assert sig is None
+    assert "Disabled" in strat._last_scan_state
     assert strat.on_candle(_ml_test_bar(perp_key, 3600, ts_blocked, 95000.0, 95050.0, 94950.0, 95000.0, 100)) is None
 
 
 def test_next_tick_ob_l2_fill_zero_trigger_price_fill(tmp_path: Path) -> None:
-    settings = Settings(data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
+    settings = Settings(data_dir=str(tmp_path / "data"), cache_dir=str(tmp_path / "cache"))
     daemon = CryptoDeskDaemon(settings=settings, data_dir=tmp_path / "data", cache_dir=tmp_path / "cache")
     daemon.bootstrap_universe(fetch_live_products=False)
 
@@ -473,8 +470,8 @@ def test_ml_meta_zero_lookahead_isolation_priority_veto_and_hmac(tmp_path: Path)
 
 def test_50k_pool_limits_and_shadow_insufficient_funds_routing(tmp_path: Path) -> None:
     settings = Settings(
-        data_dir=tmp_path / "data",
-        cache_dir=tmp_path / "cache",
+        data_dir=str(tmp_path / "data"),
+        cache_dir=str(tmp_path / "cache"),
         paper_capital_pool=50_000.0,
         max_capital_util_pct=0.95,
         daily_loss_limit_pct=0.10,

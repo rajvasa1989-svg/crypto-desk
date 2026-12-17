@@ -1,7 +1,7 @@
 strategy_id = "eth_opt_gamma_squeeze"
 underlying = "ETH"
 instrument_type = "OPTIONS"
-entry_class = "StrategyImpl"
+entry_class = "OptionsSqueezeBreakoutStrategy"
 enabled = false
 lifecycle_state = "PAPER"
 strike_spec = "ATM"
