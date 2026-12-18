@@ -77,15 +77,15 @@ def round_tick(price: float, tick_size: float) -> float:
     return round(round(price / tick_size) * tick_size, 10)
 
 
-def atomic_write_text(target: Path, content: str, encoding: str = "utf-8") -> None:
-    """Atomically write text to target using a same-directory temp file + os.replace."""
+def atomic_write_bytes(target: Path, content: bytes) -> None:
+    """Atomically write raw bytes to target using a same-directory temp file + os.replace."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     fd_owned = True
     try:
-        handle = os.fdopen(fd, "w", encoding=encoding)
+        handle = os.fdopen(fd, "wb")
         fd_owned = False
         with handle:
             handle.write(content)
@@ -98,6 +98,26 @@ def atomic_write_text(target: Path, content: str, encoding: str = "utf-8") -> No
                 os.close(fd)
             except OSError:
                 pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_text(target: Path, content: str, encoding: str = "utf-8") -> None:
+    """Atomically write text to target using a same-directory temp file + os.replace."""
+    atomic_write_bytes(target, content.encode(encoding))
+
+
+def atomic_replace_via_temp(target: Path, writer: Any) -> None:
+    """Create a same-directory temp file, invoke writer(tmp_path), and atomically replace target."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        writer(tmp_path)
+        os.replace(tmp_path, target)
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 

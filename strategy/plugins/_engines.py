@@ -382,6 +382,21 @@ class _BaseCryptoCartridge(BaseStrategy):
             and candle.volume <= 0
         )
 
+    def _accept_perp_candle(self, candle: Candle) -> bool:
+        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
+            return False
+        return not self._is_dead_bar(candle)
+
+    def _compute_basis_bps(self) -> float | None:
+        # Price extension from an EMA is not a mark/spot observation.
+        mark, spot = self._last_mark_price, self._last_spot_price
+        # Require both legs to refresh before the next sample. Warmup restores live quotes.
+        self._last_mark_price = self._last_spot_price = 0.0
+        if not (math.isfinite(mark) and math.isfinite(spot) and mark > 0 and spot > 0):
+            self._last_scan_state = "Waiting for mark and spot"
+            return None
+        return (mark - spot) / spot * 10_000.0
+
     def _resolve_adaptive_exit_plan(self, spot_close: float) -> tuple[ExitPlan, float, float]:
         """Scale this strategy's ExitPlan dynamically using live 14-bar ATR% vs its empirical baseline.
 
@@ -538,13 +553,16 @@ class FuturesTrendBreakoutStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         prev_candles = deque(self._candles)
         self._candles.append(candle)
         if len(prev_candles) < max(self.slow_ema, self.breakout_lookback, 15):
+            self._last_scan_state = "Warming up EMA and channel"
             return None
         if self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = "Cooldown"
             return None
 
         closes = [c.close for c in self._candles]
@@ -552,6 +570,7 @@ class FuturesTrendBreakoutStrategy(_BaseCryptoCartridge):
         es = ema_series(closes, self.slow_ema)
         atr = atr_value(self._candles, 14)
         if candle.close <= 0.0 or (atr / candle.close) < self.min_atr_pct:
+            self._last_scan_state = "Invalid close or ATR below minimum"
             return None
         hi, lo = donchian_channel(prev_candles, self.breakout_lookback)
         trend = "Bull" if ef > es else "Bear"
@@ -594,6 +613,8 @@ class FuturesTrendBreakoutStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_donchian_breakout_short",
             )
+        missed = "Inside channel" if lo <= candle.close <= hi else "Trend, body, funding or book mismatch"
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -631,9 +652,7 @@ class FuturesVWAPMeanReversionStrategy(_BaseCryptoCartridge):
         self.max_ema_gap_pct = float(max_ema_gap_pct)
 
     def on_candle(self, candle: Candle) -> Signal | None:
-        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
-            return None
-        if self._is_dead_bar(candle):
+        if not self._accept_perp_candle(candle):
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -656,9 +675,11 @@ class FuturesVWAPMeanReversionStrategy(_BaseCryptoCartridge):
         rsi = rsi_value(closes, self.rsi_period)
         self._last_scan_state = f"VWAP Z={z:+.2f} · RSI={rsi:.0f}"
 
-        if z <= -self.zscore_entry and rsi <= self.rsi_oversold:
-            if self.require_reversal_bar and candle.close <= candle.open:
-                return None
+        if (
+            z <= -self.zscore_entry
+            and rsi <= self.rsi_oversold
+            and not (self.require_reversal_bar and candle.close <= candle.open)
+        ):
             return self._emit(
                 instrument_key=self.perp_key,
                 side="BUY",
@@ -667,9 +688,11 @@ class FuturesVWAPMeanReversionStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_vwap_reversion_long",
             )
-        if z >= self.zscore_entry and rsi >= self.rsi_overbought:
-            if self.require_reversal_bar and candle.close >= candle.open:
-                return None
+        if (
+            z >= self.zscore_entry
+            and rsi >= self.rsi_overbought
+            and not (self.require_reversal_bar and candle.close >= candle.open)
+        ):
             return self._emit(
                 instrument_key=self.perp_key,
                 side="SELL",
@@ -718,13 +741,14 @@ class FuturesVolatilitySqueezeStrategy(_BaseCryptoCartridge):
         self._bw_hist: deque[float] = deque(maxlen=max(120, self.quantile_lookback + 5))
 
     def on_candle(self, candle: Candle) -> Signal | None:
-        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
-            return None
-        if self._is_dead_bar(candle):
+        if not self._accept_perp_candle(candle):
+            if candle.instrument_key == self.perp_key and candle.timeframe_sec == self.timeframe_sec:
+                self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
         if len(self._candles) < self.bb_period + 2:
+            self._last_scan_state = "Warming up Bollinger bands"
             return None
 
         closes = [c.close for c in self._candles]
@@ -749,6 +773,7 @@ class FuturesVolatilitySqueezeStrategy(_BaseCryptoCartridge):
         if not in_squeeze or self._bars_since_signal < self.cooldown_bars or std <= 0.0:
             return None
         if not self._volume_surge_ok(self._candles, self.min_vol_mult):
+            self._last_scan_state = "Volume below surge threshold"
             return None
 
         if (
@@ -1066,9 +1091,7 @@ class OptionsTrendBreakoutStrategy(_BaseCryptoCartridge):
         self.max_opposing_obi = float(max_opposing_obi)
 
     def on_candle(self, candle: Candle) -> Signal | None:
-        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
-            return None
-        if self._is_dead_bar(candle):
+        if not self._accept_perp_candle(candle):
             return None
         self._bars_since_signal += 1
         prev_candles = deque(self._candles)
@@ -1159,10 +1182,12 @@ class FuturesInsideBarBreakoutStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
         if len(self._candles) < 16 or self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = "Cooldown" if self._bars_since_signal < self.cooldown_bars else "Warming up"
             return None
 
         mother = self._candles[-3]
@@ -1176,6 +1201,7 @@ class FuturesInsideBarBreakoutStrategy(_BaseCryptoCartridge):
             else f"Scanning ({len(self._candles)}b)"
         )
         if not is_inside or atr <= 0.0 or mother_rng < (self.min_mother_atr * atr):
+            self._last_scan_state = "No inside bar" if not is_inside else "Mother range or ATR too low"
             return None
         if not self._volume_surge_ok(self._candles, self.min_vol_mult):
             self._last_scan_state = "Inside Bar · Low Vol"
@@ -1205,6 +1231,8 @@ class FuturesInsideBarBreakoutStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_inside_bar_breakout_short",
             )
+        missed = "No confirmed mother-bar breakout"
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -1237,10 +1265,12 @@ class FuturesFakeoutTrapStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
         if len(self._candles) < self.channel_lookback + 3 or self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = "Cooldown" if self._bars_since_signal < self.cooldown_bars else "Warming up"
             return None
 
         hist = list(self._candles)
@@ -1310,20 +1340,14 @@ class FuturesBasisSpotFadeStrategy(_BaseCryptoCartridge):
         self.require_reversal_bar = bool(int(require_reversal_bar))
 
     def on_candle(self, candle: Candle) -> Signal | None:
-        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
-            return None
-        if self._is_dead_bar(candle):
+        if not self._accept_perp_candle(candle):
+            if candle.instrument_key == self.perp_key and candle.timeframe_sec == self.timeframe_sec:
+                self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
 
-        basis_bps: float | None = None
-        if self._last_mark_price > 0.0 and self._last_spot_price > 0.0:
-            basis_bps = ((self._last_mark_price - self._last_spot_price) / self._last_spot_price) * 10_000.0
-        elif len(self._candles) >= 21 and candle.close > 0.0:
-            es = ema_series([c.close for c in self._candles], 21)
-            if es > 0.0:
-                basis_bps = ((candle.close - es) / es) * 10_000.0
+        basis_bps = self._compute_basis_bps()
         if basis_bps is None:
             return None
         self._basis_hist.append(basis_bps)
@@ -1340,6 +1364,7 @@ class FuturesBasisSpotFadeStrategy(_BaseCryptoCartridge):
 
         if z >= self.zscore_entry and basis_bps >= self.min_abs_basis_bps:
             if self.require_reversal_bar and candle.close >= candle.open:
+                self._last_scan_state = "Bearish reversal required"
                 return None
             return self._emit(
                 instrument_key=self.perp_key,
@@ -1351,6 +1376,7 @@ class FuturesBasisSpotFadeStrategy(_BaseCryptoCartridge):
             )
         if z <= -self.zscore_entry and basis_bps <= -self.min_abs_basis_bps:
             if self.require_reversal_bar and candle.close <= candle.open:
+                self._last_scan_state = "Bullish reversal required"
                 return None
             return self._emit(
                 instrument_key=self.perp_key,
@@ -1360,6 +1386,8 @@ class FuturesBasisSpotFadeStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_basis_spot_fade_long",
             )
+        missed = f"Need |Z| ≥ {self.zscore_entry:g} and |basis| ≥ {self.min_abs_basis_bps:g}bp"
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -1396,6 +1424,7 @@ class FuturesFundingCLVFadeStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -1506,9 +1535,7 @@ class OptionsIronCondorStrategy(_BaseCryptoCartridge):
         return 0.0 < hrs_to_exp <= self.min_dte_hours
 
     def on_candle(self, candle: Candle) -> Signal | None:
-        if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
-            return None
-        if self._is_dead_bar(candle):
+        if not self._accept_perp_candle(candle):
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -1589,6 +1616,7 @@ class FuturesOIMomentumBuildStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -1608,6 +1636,7 @@ class FuturesOIMomentumBuildStrategy(_BaseCryptoCartridge):
         oi_chg = (cur_oi - prev_oi) / prev_oi
         self._last_scan_state = f"OI {oi_chg * 100:+.2f}% · Px {px_chg * 100:+.2f}%"
         if self._bars_since_signal < self.cooldown_bars:
+            self._last_scan_state = "Cooldown"
             return None
 
         if (
@@ -1639,7 +1668,7 @@ class FuturesOIMomentumBuildStrategy(_BaseCryptoCartridge):
         return None
 
 
-class FuturesBasisCLVFadeStrategy(_BaseCryptoCartridge):
+class FuturesBasisCLVFadeStrategy(_BaseCryptoCartridge):  # skylos: ignore[SKY-U004] - loaded via TOML entry_class
     """Perpetual vs Spot basis z-score + 4-bar CLV absorption fade (exports_v2 LTC/AAVE Diamond)."""
 
     DEFAULT_EXIT_PLAN = ExitPlan(
@@ -1672,17 +1701,12 @@ class FuturesBasisCLVFadeStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
 
-        basis_bps: float | None = None
-        if self._last_mark_price > 0.0 and self._last_spot_price > 0.0:
-            basis_bps = ((self._last_mark_price - self._last_spot_price) / self._last_spot_price) * 10_000.0
-        elif len(self._candles) >= 21 and candle.close > 0.0:
-            es = ema_series([c.close for c in self._candles], 21)
-            if es > 0.0:
-                basis_bps = ((candle.close - es) / es) * 10_000.0
+        basis_bps = self._compute_basis_bps()
         if basis_bps is None:
             return None
         self._basis_hist.append(basis_bps)
@@ -1733,7 +1757,7 @@ class FuturesBasisCLVFadeStrategy(_BaseCryptoCartridge):
         return None
 
 
-class FuturesSqueezeFundingCLVStrategy(_BaseCryptoCartridge):
+class FuturesSqueezeFundingCLVStrategy(_BaseCryptoCartridge):  # skylos: ignore[SKY-U004] - loaded via TOML entry_class
     """Low-vol squeeze + funding z-score + 4-bar CLV + 48h momentum (exports_v2 ETH 3-yr Diamond)."""
 
     DEFAULT_EXIT_PLAN = ExitPlan(
@@ -1770,6 +1794,7 @@ class FuturesSqueezeFundingCLVStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -1806,6 +1831,7 @@ class FuturesSqueezeFundingCLVStrategy(_BaseCryptoCartridge):
         self._last_scan_state = f"BW={bw:.3f} Sqz={int(in_squeeze)} · Sc={score:+.2f}"
 
         if not in_squeeze:
+            self._last_scan_state = "No active squeeze"
             return None
         if score <= -self.zscore_entry:
             return self._emit(
@@ -1825,10 +1851,12 @@ class FuturesSqueezeFundingCLVStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_squeeze_funding_clv_long",
             )
+        missed = f"Need |score| ≥ {self.zscore_entry:g}"
+        self._last_scan_state += f" · {missed}"
         return None
 
 
-class FuturesCrossAssetMomFadeStrategy(_BaseCryptoCartridge):
+class FuturesCrossAssetMomFadeStrategy(_BaseCryptoCartridge):  # skylos: ignore[SKY-U004] - loaded via TOML entry_class
     """Cross-asset -cx_eth_btc_mom_24h relative momentum fade (exports_v2 SOL 3-yr Diamond)."""
 
     DEFAULT_EXIT_PLAN = ExitPlan(
@@ -1872,6 +1900,7 @@ class FuturesCrossAssetMomFadeStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
 
         self._bars_since_signal += 1
@@ -1919,6 +1948,8 @@ class FuturesCrossAssetMomFadeStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_cx_eth_btc_mom_fade_long",
             )
+        missed = f"Need |Z| ≥ {self.zscore_entry:g}"
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -1955,6 +1986,7 @@ class FuturesMondayLowVolTrapStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -2023,17 +2055,12 @@ class FuturesBasisSnapbackStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
 
-        basis_bps: float | None = None
-        if self._last_mark_price > 0.0 and self._last_spot_price > 0.0:
-            basis_bps = ((self._last_mark_price - self._last_spot_price) / self._last_spot_price) * 10_000.0
-        elif len(self._candles) >= 21 and candle.close > 0.0:
-            es = ema_series([c.close for c in self._candles], 21)
-            if es > 0.0:
-                basis_bps = ((candle.close - es) / es) * 10_000.0
+        basis_bps = self._compute_basis_bps()
         if basis_bps is None:
             return None
         self._basis_hist.append(basis_bps)
@@ -2065,6 +2092,8 @@ class FuturesBasisSnapbackStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_basis_snapback_long",
             )
+        missed = f"Need |Z| ≥ {self.zscore_entry:g} and |basis| ≥ {self.min_abs_basis_bps:g}bp"
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -2100,6 +2129,7 @@ class FuturesOILeverageMomentumStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -2129,6 +2159,10 @@ class FuturesOILeverageMomentumStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_oi_leverage_momentum_long",
             )
+        missed = "Return below minimum" if ret < self.min_ret else (
+            "OI below minimum" if oi_chg < self.min_oi_chg else "Funding below minimum"
+        )
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -2168,6 +2202,7 @@ class FuturesLiqFlushSpringboardStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         self._candles.append(candle)
@@ -2189,17 +2224,9 @@ class FuturesLiqFlushSpringboardStrategy(_BaseCryptoCartridge):
 
         ret = (candle.close - prev_close) / prev_close
         oi_chg = (cur_oi - prev_oi) / prev_oi
-        basis_bps = 0.0
-        if (
-            self._last_mark_price > 0.0
-            and self._last_spot_price > 0.0
-            and abs(self._last_mark_price - self._last_spot_price) > 1e-9
-        ):
-            basis_bps = ((self._last_mark_price - self._last_spot_price) / self._last_spot_price) * 10_000.0
-        elif len(self._candles) >= 21 and candle.close > 0.0:
-            es = ema_series([c.close for c in self._candles], 21)
-            if es > 0.0:
-                basis_bps = ((candle.close - es) / es) * 10_000.0
+        basis_bps = self._compute_basis_bps()
+        if basis_bps is None:
+            return None
         self._last_scan_state = f"Ret={ret * 100:+.2f}% · OI={oi_chg * 100:+.2f}% · B={basis_bps:+.1f}bp"
 
         if ret <= self.max_ret and oi_chg <= self.max_oi_chg and basis_bps <= self.max_basis_bps:
@@ -2211,6 +2238,10 @@ class FuturesLiqFlushSpringboardStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_liq_flush_springboard_long",
             )
+        missed = "Return above limit" if ret > self.max_ret else (
+            "OI above limit" if oi_chg > self.max_oi_chg else "Basis above limit"
+        )
+        self._last_scan_state += f" · {missed}"
         return None
 
 
@@ -2247,11 +2278,13 @@ class FuturesClimaxSpikeFadeStrategy(_BaseCryptoCartridge):
         if candle.instrument_key != self.perp_key or candle.timeframe_sec != self.timeframe_sec:
             return None
         if self._is_dead_bar(candle):
+            self._last_scan_state = "Flat zero-volume bar"
             return None
         self._bars_since_signal += 1
         prev_close = self._candles[-1].close if self._candles else 0.0
         self._candles.append(candle)
         if prev_close <= 0.0:
+            self._last_scan_state = "Missing previous close"
             return None
         bar_ret = (candle.close - prev_close) / prev_close
         self._ret_hist.append(bar_ret)
@@ -2263,11 +2296,13 @@ class FuturesClimaxSpikeFadeStrategy(_BaseCryptoCartridge):
         mean_r = sum(hist_rets) / float(len(hist_rets))
         std_r = math.sqrt(sum((x - mean_r) ** 2 for x in hist_rets) / float(len(hist_rets)))
         if std_r <= 1e-7:
+            self._last_scan_state = "Insufficient return variation"
             return None
         z_ret = (bar_ret - mean_r) / std_r
         vol_ok = self._volume_surge_ok(self._candles, self.min_vol_mult)
         self._last_scan_state = f"RetZ={z_ret:+.2f} · VolSurge={int(vol_ok)}"
         if not vol_ok:
+            self._last_scan_state = "Volume below threshold"
             return None
 
         if z_ret >= self.zscore_entry:
@@ -2288,4 +2323,6 @@ class FuturesClimaxSpikeFadeStrategy(_BaseCryptoCartridge):
                 ts_ms=candle.ts_ms,
                 reason="fut_climax_spike_fade_long",
             )
+        missed = f"Need |Z| ≥ {self.zscore_entry:g}"
+        self._last_scan_state += f" · {missed}"
         return None

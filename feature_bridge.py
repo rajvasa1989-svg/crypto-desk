@@ -235,40 +235,17 @@ class FeatureBridge:
         rsi = 100.0 - (100.0 / (1.0 + rs))
         return (rsi - 50.0) / 50.0
 
-    def extract_features(
-        self,
-        symbol: str,
-        *,
-        side: str,
-        as_of_ts_ms: int,
-        spread_bps: float | None = None,
-        top_book_qty: int | None = None,
-        flow_snapshot: Any | None = None,
-    ) -> dict[str, float]:
-        """Build a strictly causal feature dictionary from closed bars (< as_of_ts_ms) + live L2 state."""
-        sym = symbol.upper().strip()
-        bars_1h = self.closed_bars(sym, 3600, as_of_ts_ms=as_of_ts_ms, limit=64)
-        bars_4h = self.closed_bars(sym, 14400, as_of_ts_ms=as_of_ts_ms, limit=48)
-        st = self.micro_state(sym)
-
-        closes_1h = [b.close for b in bars_1h if b.close > 0.0]
-        ret_1h = 0.0
-        ret_4h = 0.0
-        ret_24h = 0.0
+    def _compute_price_bar_metrics(
+        self, bars_1h: list[Candle], closes_1h: list[float]
+    ) -> tuple[float, float, float, float, float, float]:
+        ret_1h = (closes_1h[-1] - closes_1h[-2]) / closes_1h[-2] if len(closes_1h) >= 2 else 0.0
+        ret_4h = (closes_1h[-1] - closes_1h[-5]) / closes_1h[-5] if len(closes_1h) >= 5 else 0.0
+        ret_24h = (closes_1h[-1] - closes_1h[-25]) / closes_1h[-25] if len(closes_1h) >= 25 else 0.0
         ema_gap_1h = 0.0
+        if len(closes_1h) >= 10:
+            ema_gap_1h = (self._calc_ema(closes_1h, 9) - self._calc_ema(closes_1h, 21)) / closes_1h[-1]
         vol_ratio_1h = 1.0
         clv_1h = 0.0
-
-        if len(closes_1h) >= 2:
-            ret_1h = (closes_1h[-1] - closes_1h[-2]) / closes_1h[-2]
-        if len(closes_1h) >= 5:
-            ret_4h = (closes_1h[-1] - closes_1h[-5]) / closes_1h[-5]
-        if len(closes_1h) >= 25:
-            ret_24h = (closes_1h[-1] - closes_1h[-25]) / closes_1h[-25]
-        if len(closes_1h) >= 10:
-            ef = self._calc_ema(closes_1h, 9)
-            es = self._calc_ema(closes_1h, 21)
-            ema_gap_1h = (ef - es) / closes_1h[-1]
         if len(bars_1h) >= 6:
             vols = [b.volume for b in bars_1h[-21:-1] if b.volume > 0]
             if vols and bars_1h[-1].volume > 0:
@@ -278,16 +255,11 @@ class FeatureBridge:
                 for b in bars_1h[-4:]
             ]
             clv_1h = sum(clvs) / float(len(clvs))
+        return ret_1h, ret_4h, ret_24h, ema_gap_1h, vol_ratio_1h, clv_1h
 
-        atr_1h_pct = self._calc_atr_pct(bars_1h, 14)
-        atr_4h_pct = self._calc_atr_pct(bars_4h, 14)
-        rsi_1h = self._calc_rsi_norm(closes_1h, 14)
-
-        eff_spread = float(spread_bps) if spread_bps is not None else float(st.spread_bps)
-        eff_depth = int(top_book_qty) if top_book_qty is not None else int(st.top_book_qty)
-        side_sign = 1.0 if side.upper() == "BUY" else -1.0
-
-        # Rolling 72h basis z-score, 4h OI change, and BTC-relative 1h return
+    def _compute_cross_asset_metrics(
+        self, sym: str, st: L2MicroState, ret_1h: float, as_of_ts_ms: int
+    ) -> tuple[float, float, float]:
         basis_z_72h = 0.0
         b_hist = self._basis_hist_1h.get(sym)
         if b_hist and len(b_hist) >= 12:
@@ -306,9 +278,34 @@ class FeatureBridge:
         if sym != "BTC":
             btc_bars = self.closed_bars("BTC", 3600, as_of_ts_ms=as_of_ts_ms, limit=3)
             if len(btc_bars) >= 2 and btc_bars[-2].close > 0.0:
-                btc_ret = (btc_bars[-1].close - btc_bars[-2].close) / btc_bars[-2].close
-                btc_rel_ret_1h = ret_1h - btc_ret
+                btc_rel_ret_1h = ret_1h - ((btc_bars[-1].close - btc_bars[-2].close) / btc_bars[-2].close)
+        return basis_z_72h, oi_chg_4h, btc_rel_ret_1h
 
+    def extract_features(
+        self,
+        symbol: str,
+        *,
+        side: str,
+        as_of_ts_ms: int,
+        spread_bps: float | None = None,
+        top_book_qty: int | None = None,
+        flow_snapshot: Any | None = None,
+    ) -> dict[str, float]:
+        """Build a strictly causal feature dictionary from closed bars (< as_of_ts_ms) + live L2 state."""
+        sym = symbol.upper().strip()
+        bars_1h = self.closed_bars(sym, 3600, as_of_ts_ms=as_of_ts_ms, limit=64)
+        bars_4h = self.closed_bars(sym, 14400, as_of_ts_ms=as_of_ts_ms, limit=48)
+        st = self.micro_state(sym)
+        closes_1h = [b.close for b in bars_1h if b.close > 0.0]
+
+        ret_1h, ret_4h, ret_24h, ema_gap_1h, vol_ratio_1h, clv_1h = self._compute_price_bar_metrics(
+            bars_1h, closes_1h
+        )
+        basis_z_72h, oi_chg_4h, btc_rel_ret_1h = self._compute_cross_asset_metrics(sym, st, ret_1h, as_of_ts_ms)
+
+        eff_spread = float(spread_bps) if spread_bps is not None else float(st.spread_bps)
+        eff_depth = int(top_book_qty) if top_book_qty is not None else int(st.top_book_qty)
+        side_sign = 1.0 if side.upper() == "BUY" else -1.0
         dt = datetime.fromtimestamp(max(0, as_of_ts_ms) / 1000.0, tz=UTC)
         hour_rad = (2.0 * math.pi * (dt.hour + dt.minute / 60.0)) / 24.0
 
@@ -320,9 +317,9 @@ class FeatureBridge:
             "dir_ret_1h": float(ret_1h * side_sign),
             "dir_ret_4h": float(ret_4h * side_sign),
             "ema_gap_1h": float(ema_gap_1h * side_sign),
-            "atr_1h_pct": float(atr_1h_pct),
-            "atr_4h_pct": float(atr_4h_pct),
-            "rsi_1h": float(rsi_1h * side_sign),
+            "atr_1h_pct": float(self._calc_atr_pct(bars_1h, 14)),
+            "atr_4h_pct": float(self._calc_atr_pct(bars_4h, 14)),
+            "rsi_1h": float(self._calc_rsi_norm(closes_1h, 14) * side_sign),
             "vol_ratio_1h": float(vol_ratio_1h),
             "clv_1h": float(clv_1h * side_sign),
             "spread_bps": float(eff_spread),

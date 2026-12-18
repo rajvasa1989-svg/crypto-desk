@@ -23,13 +23,6 @@ def now_ms() -> int:
     return int(datetime.now(tz=UTC).timestamp() * 1000)
 
 
-def to_epoch_ms(dt: datetime) -> int:
-    """Convert a timezone-aware datetime to epoch milliseconds."""
-    if dt.tzinfo is None:
-        raise ValueError("Naive datetime is not allowed; attach UTC or IST tzinfo")
-    return int(dt.timestamp() * 1000)
-
-
 def from_epoch_ms(ts_ms: int) -> datetime:
     """Convert epoch milliseconds to a timezone-aware IST datetime."""
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)

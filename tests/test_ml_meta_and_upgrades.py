@@ -61,17 +61,9 @@ def _ml_test_bar(
     c: float,
     vol: int = 100,
 ) -> Candle:
-    return Candle(
-        instrument_key=ikey,
-        timeframe_sec=tf,
-        ts_ms=ts_ms,
-        open=o,
-        high=h,
-        low=lo,
-        close=c,
-        volume=vol,
-        oi=0,
-    )
+    from tests._factories import make_candle
+
+    return make_candle(ikey, tf, ts_ms, o, h, lo, c, vol, oi=0)
 
 
 def test_chronos_before_lightgbm_import_order_and_subprocess_safety() -> None:
@@ -108,10 +100,10 @@ def test_chronos_before_lightgbm_import_order_and_subprocess_safety() -> None:
     assert "OK" in proc.stdout
 
 
-def test_all_50_strategies_intact_and_upgraded_in_place() -> None:
+def test_strategy_manifest_roster_and_exit_plans() -> None:
     plugins_dir = ROOT_DIR / "strategy" / "plugins"
     toml_files = sorted(plugins_dir.glob("*.toml"))
-    assert len(toml_files) == 55
+    assert len(toml_files) == 53
 
     active_paper: set[str] = set()
     active_shadow: set[str] = set()

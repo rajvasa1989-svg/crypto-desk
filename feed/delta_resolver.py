@@ -7,7 +7,6 @@ plus active nearest-expiry ATM options (CE/PE) on options-enabled underlyings (B
 from __future__ import annotations
 
 import json
-import logging
 import math
 import time
 import urllib.parse
@@ -25,7 +24,6 @@ from config import (
 from core.models import ContractSpec
 from core.utils import atomic_write_text
 
-logger = logging.getLogger(__name__)
 MAX_REST_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
@@ -249,11 +247,11 @@ class DeltaProductResolver:
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme.lower() != "https" or not parsed.netloc:
             raise ValueError(f"Delta REST URL must use https:// scheme, got {url!r}")
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310  # HTTPS scheme enforced above
             url,
             headers={"Accept": "application/json", "User-Agent": "CryptoDeskV2/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:  # noqa: S310  # HTTPS scheme enforced above
             raw = resp.read(MAX_REST_RESPONSE_BYTES + 1)
         if len(raw) > MAX_REST_RESPONSE_BYTES:
             raise ValueError(f"Delta REST response exceeded {MAX_REST_RESPONSE_BYTES} bytes")
@@ -551,9 +549,3 @@ class DeltaProductResolver:
 
     def get_spec(self, instrument_key: str) -> ContractSpec | None:
         return self._specs_by_key.get(instrument_key)
-
-    def all_specs(self) -> dict[str, ContractSpec]:
-        if not self._specs_by_key:
-            for spec in self.all_perpetuals().values():
-                self._specs_by_key[spec.instrument_key] = spec
-        return dict(self._specs_by_key)

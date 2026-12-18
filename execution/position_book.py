@@ -137,6 +137,13 @@ class PositionBook:
     def has_open_for_strategy(self, strategy_id: str) -> bool:
         return any(p.strategy_id == strategy_id for p in self._positions.values())
 
+    @staticmethod
+    def entry_key(sig: Signal) -> str:
+        """Share the durable candle key across daemon, replay and direct book entry."""
+        if sig.strategy_id and sig.ts_ms > 0:
+            return f"{sig.strategy_id}:{int(sig.ts_ms)}:{sig.side.upper()}"
+        return f"signal:{sig.signal_id}" if sig.signal_id else ""
+
     def open_position(
         self,
         signal: Signal,
@@ -218,13 +225,12 @@ class PositionBook:
             entry_context_json=ctx_json,
             exit_plan=ep,
         )
-        self._positions[pos.position_id] = pos
-        self._entry_charges[pos.position_id] = order.charges
-        self._entry_slippage_bps[pos.position_id] = order.slippage_bps
-
+        idempotency_key = idempotency_key.strip() or self.entry_key(signal)
+        if not idempotency_key:
+            raise ValueError("Cannot persist an entry without a candle key or signal ID")
         ep_json = msgspec.json.encode(ep).decode("utf-8") if ep is not None else ""
-        try:
-            with self.store._lock, self.store.connect() as conn:
+        with self.store._lock:
+            with self.store.connect() as conn:
                 conn.execute(
                     """
                     INSERT INTO orders (
@@ -290,11 +296,10 @@ class PositionBook:
                         order.slippage_bps,
                     ),
                 )
-        except BaseException:
-            self._positions.pop(pos.position_id, None)
-            self._entry_charges.pop(pos.position_id, None)
-            self._entry_slippage_bps.pop(pos.position_id, None)
-            raise
+            # Publish only committed fills. Rejected concurrent inserts never enter memory.
+            self._entry_charges[pos.position_id] = order.charges
+            self._entry_slippage_bps[pos.position_id] = order.slippage_bps
+            self._positions[pos.position_id] = pos
         return pos
 
     def _compute_gross_pnl_inr(self, pos: Position, price: float) -> float:
@@ -318,6 +323,109 @@ class PositionBook:
             )
         return round(total_delta, 4)
 
+    @staticmethod
+    def _advance_stop(pos: Position, candidate: float, is_buy: bool) -> None:
+        if pos.stop_price is None or (candidate > pos.stop_price if is_buy else candidate < pos.stop_price):
+            pos.stop_price = candidate
+
+    def mark_for_decision(self, pos: Position, ltp: float) -> None:
+        """Refresh valuation and excursions without moving the stop before staged decisions."""
+        if not math.isfinite(ltp) or ltp <= 0:
+            return
+        pos.last_price = ltp
+        pos.unrealized_pnl = round(self._compute_gross_pnl_inr(pos, ltp), 4)
+        is_buy = pos.side == "BUY"
+        if is_buy:
+            pos.high_water_price = max(pos.high_water_price, ltp)
+            pos.low_water_price = ltp if pos.low_water_price <= 0.0 else min(pos.low_water_price, ltp)
+        else:
+            pos.high_water_price = ltp if pos.high_water_price <= 0.0 else min(pos.high_water_price, ltp)
+            pos.low_water_price = max(pos.low_water_price, ltp)
+
+    @staticmethod
+    def _advance_plan_stops(pos: Position) -> None:
+        is_buy = pos.side == "BUY"
+        ep = pos.exit_plan
+        if ep is None or pos.entry_price <= 0.0:
+            return
+        mfe_pct = (
+            (pos.high_water_price - pos.entry_price) / pos.entry_price
+            if is_buy
+            else (pos.entry_price - pos.high_water_price) / pos.entry_price
+        )
+        if ep.sl_pct > 0.0:
+            be_r = 1.20 if ep.auto_be_r is None else float(ep.auto_be_r)
+            if be_r > 0.0 and mfe_pct >= (be_r * ep.sl_pct):
+                fee_buf = 0.05 if pos.instrument_type.upper() == "OPTIONS" else 0.0015
+                be_stop = round(pos.entry_price * (1.0 + fee_buf if is_buy else 1.0 - fee_buf), 6)
+                PositionBook._advance_stop(pos, be_stop, is_buy)
+
+        if ep.trail_activate_pct and ep.trail_step_pct and mfe_pct >= ep.trail_activate_pct:
+            pos.trail_active = True
+            eff_step = float(ep.trail_step_pct)
+            if (
+                pos.instrument_type.upper() == "FUTURES"
+                and mfe_pct >= (1.5 * float(ep.trail_activate_pct))
+            ):
+                eff_step *= 0.65
+            new_stop = round(
+                pos.high_water_price * (1.0 - eff_step if is_buy else 1.0 + eff_step),
+                6,
+            )
+            PositionBook._advance_stop(pos, new_stop, is_buy)
+
+    def _evaluate_mtm_exit_reason(self, pos: Position, ltp: float, now_ts_ms: int) -> str:
+        is_buy = pos.side == "BUY"
+        ep = pos.exit_plan
+        if pos.instrument_type.upper() == "FUTURES" and pos.entry_price > 0.0:
+            eff_im = (
+                pos.initial_margin_pct
+                if pos.initial_margin_pct > 0.0
+                else compute_isolated_margin_pct(
+                    instrument_type=pos.instrument_type,
+                    sl_pct=float(ep.sl_pct) if ep is not None else 0.0,
+                    min_margin_pct=self.default_leverage_margin_pct,
+                )
+            )
+            eff_mm = max(self.maintenance_margin_pct, pos.maintenance_margin_pct)
+            liq_px = compute_liquidation_price(
+                entry_price=pos.entry_price,
+                side=pos.side,
+                qty=pos.qty,
+                contract_value=pos.contract_value,
+                usd_inr_rate=self.usd_inr_rate,
+                funding_accrued_inr=pos.funding_accrued,
+                initial_margin_pct=eff_im,
+                maintenance_margin_pct=eff_mm,
+            )
+            if liq_px > 0.0 and ((is_buy and ltp <= liq_px) or (not is_buy and ltp >= liq_px)):
+                return "LIQUIDATION"
+        if pos.stop_price is not None and (
+            (is_buy and ltp <= pos.stop_price) or (not is_buy and ltp >= pos.stop_price)
+        ):
+            return "TRAIL_SL" if pos.trail_active else "STOP_LOSS"
+        if pos.target_price is not None and (
+            (is_buy and ltp >= pos.target_price) or (not is_buy and ltp <= pos.target_price)
+        ):
+            return "TARGET"
+        if (
+            not pos.partial_taken
+            and pos.qty >= 2
+            and ep is not None
+            and ep.partial_tp_r is not None
+            and ep.partial_tp_r > 0.0
+            and ep.sl_pct > 0.0
+            and pos.entry_price > 0.0
+        ):
+            cur_gain_pct = (
+                (ltp - pos.entry_price) / pos.entry_price
+                if is_buy
+                else (pos.entry_price - ltp) / pos.entry_price
+            )
+            if cur_gain_pct >= (float(ep.partial_tp_r) * float(ep.sl_pct)):
+                return "PARTIAL_TP"
+        return self._evaluate_time_stop(pos, now_ts_ms)
+
     def mark_to_market(
         self,
         instrument_key: str,
@@ -332,110 +440,12 @@ class PositionBook:
         for pos in list(self._positions.values()):
             if pos.instrument_key != instrument_key:
                 continue
-            pos.last_price = ltp
-            pos.unrealized_pnl = round(self._compute_gross_pnl_inr(pos, ltp), 4)
+            self.mark_for_decision(pos, ltp)
 
-            is_buy = pos.side == "BUY"
-            if is_buy:
-                if ltp > pos.high_water_price:
-                    pos.high_water_price = ltp
-                if pos.low_water_price <= 0.0 or ltp < pos.low_water_price:
-                    pos.low_water_price = ltp
-            else:
-                if pos.high_water_price <= 0.0 or ltp < pos.high_water_price:
-                    pos.high_water_price = ltp
-                if ltp > pos.low_water_price:
-                    pos.low_water_price = ltp
-
-            ep = pos.exit_plan
             prev_stop = pos.stop_price
             prev_trail = pos.trail_active
-            if ep is not None and ep.sl_pct > 0.0 and pos.entry_price > 0.0:
-                mfe_pct = (
-                    (pos.high_water_price - pos.entry_price) / pos.entry_price
-                    if is_buy
-                    else (pos.entry_price - pos.high_water_price) / pos.entry_price
-                )
-                # Auto-breakeven: +1.20R default when unset; explicit <= 0.0 disables auto-BE
-                default_be_r = 1.20
-                be_r = default_be_r if ep.auto_be_r is None else float(ep.auto_be_r)
-                if be_r > 0.0 and mfe_pct >= (be_r * ep.sl_pct):
-                    fee_buf = 0.05 if pos.instrument_type.upper() == "OPTIONS" else 0.0015
-                    if is_buy:
-                        be_stop = round(pos.entry_price * (1.0 + fee_buf), 6)
-                        if pos.stop_price is None or be_stop > pos.stop_price:
-                            pos.stop_price = be_stop
-                    else:
-                        be_stop = round(pos.entry_price * (1.0 - fee_buf), 6)
-                        if pos.stop_price is None or be_stop < pos.stop_price:
-                            pos.stop_price = be_stop
-
-            if ep is not None and ep.trail_activate_pct and ep.trail_step_pct:
-                gain_pct = (
-                    (pos.high_water_price - pos.entry_price) / pos.entry_price
-                    if is_buy
-                    else (pos.entry_price - pos.high_water_price) / pos.entry_price
-                )
-                if gain_pct >= ep.trail_activate_pct:
-                    pos.trail_active = True
-                    if is_buy:
-                        new_stop = round(pos.high_water_price * (1.0 - ep.trail_step_pct), 6)
-                        if pos.stop_price is None or new_stop > pos.stop_price:
-                            pos.stop_price = new_stop
-                    else:
-                        new_stop = round(pos.high_water_price * (1.0 + ep.trail_step_pct), 6)
-                        if pos.stop_price is None or new_stop < pos.stop_price:
-                            pos.stop_price = new_stop
-
-            reason = ""
-            if pos.instrument_type.upper() == "FUTURES" and pos.entry_price > 0.0:
-                eff_im = (
-                    pos.initial_margin_pct
-                    if pos.initial_margin_pct > 0.0
-                    else compute_isolated_margin_pct(
-                        instrument_type=pos.instrument_type,
-                        sl_pct=float(ep.sl_pct) if ep is not None else 0.0,
-                        min_margin_pct=self.default_leverage_margin_pct,
-                    )
-                )
-                eff_mm = max(self.maintenance_margin_pct, pos.maintenance_margin_pct)
-                liq_px = compute_liquidation_price(
-                    entry_price=pos.entry_price,
-                    side=pos.side,
-                    qty=pos.qty,
-                    contract_value=pos.contract_value,
-                    usd_inr_rate=self.usd_inr_rate,
-                    funding_accrued_inr=pos.funding_accrued,
-                    initial_margin_pct=eff_im,
-                    maintenance_margin_pct=eff_mm,
-                )
-                if liq_px > 0.0 and ((is_buy and ltp <= liq_px) or (not is_buy and ltp >= liq_px)):
-                    reason = "LIQUIDATION"
-            if not reason and pos.stop_price is not None:
-                if (is_buy and ltp <= pos.stop_price) or (not is_buy and ltp >= pos.stop_price):
-                    reason = "TRAIL_SL" if pos.trail_active else "STOP_LOSS"
-            if not reason and pos.target_price is not None:
-                if (is_buy and ltp >= pos.target_price) or (not is_buy and ltp <= pos.target_price):
-                    reason = "TARGET"
-            if (
-                not reason
-                and not pos.partial_taken
-                and pos.qty >= 2
-                and ep is not None
-                and ep.partial_tp_r is not None
-                and ep.partial_tp_r > 0.0
-                and ep.sl_pct > 0.0
-                and pos.entry_price > 0.0
-            ):
-                cur_gain_pct = (
-                    (ltp - pos.entry_price) / pos.entry_price
-                    if is_buy
-                    else (pos.entry_price - ltp) / pos.entry_price
-                )
-                if cur_gain_pct >= (float(ep.partial_tp_r) * float(ep.sl_pct)):
-                    reason = "PARTIAL_TP"
-            if not reason:
-                reason = self._evaluate_time_stop(pos, now_ts_ms)
+            self._advance_plan_stops(pos)
+            reason = self._evaluate_mtm_exit_reason(pos, ltp, now_ts_ms)
 
             last_flush = self._last_db_flush_ms.get(pos.position_id, 0)
             must_flush = (
@@ -510,6 +520,23 @@ class PositionBook:
             expired.append((pos, round(intrinsic, 6), "OPTION_EXPIRY"))
         return expired
 
+    @staticmethod
+    def _excursions(pos: Position) -> tuple[float, float]:
+        is_buy = pos.side == "BUY"
+        mfe_pct = 0.0
+        mae_pct = 0.0
+        if pos.entry_price > 0.0:
+            if is_buy:
+                mfe_pct = max(0.0, ((pos.high_water_price - pos.entry_price) / pos.entry_price) * 100.0)
+                lw = pos.low_water_price if pos.low_water_price > 0.0 else pos.entry_price
+                mae_pct = max(0.0, ((pos.entry_price - lw) / pos.entry_price) * 100.0)
+            else:
+                hw = pos.high_water_price if pos.high_water_price > 0.0 else pos.entry_price
+                mfe_pct = max(0.0, ((pos.entry_price - hw) / pos.entry_price) * 100.0)
+                lw = pos.low_water_price if pos.low_water_price > 0.0 else pos.entry_price
+                mae_pct = max(0.0, ((lw - pos.entry_price) / pos.entry_price) * 100.0)
+        return mfe_pct, mae_pct
+
     def partial_close_position(
         self,
         position_id: str,
@@ -550,6 +577,7 @@ class PositionBook:
         if pos.stop_price is not None:
             new_stop = max(pos.stop_price, new_stop) if is_buy else min(pos.stop_price, new_stop)
 
+        mfe_pct, mae_pct = self._excursions(pos)
         ex_ctx = {
             **(exit_context or {}),
             "partial_close": True,
@@ -575,8 +603,8 @@ class PositionBook:
             instrument_type=pos.instrument_type,
             slippage_bps=avg_slip,
             funding_paid=round(-alloc_funding, 4),
-            mfe_pct=0.0,
-            mae_pct=0.0,
+            mfe_pct=round(mfe_pct, 3),
+            mae_pct=round(mae_pct, 3),
             r_multiple=r_mult,
             trail_activated=pos.trail_active,
             position_id=f"{pos.position_id}:partial",
@@ -701,19 +729,7 @@ class PositionBook:
         net_pnl = round(gross_pnl - total_charges + pos.funding_accrued, 4)
         avg_slip = round((entry_slip + exit_order.slippage_bps) / 2.0, 3)
 
-        is_buy = pos.side == "BUY"
-        mfe_pct = 0.0
-        mae_pct = 0.0
-        if pos.entry_price > 0.0:
-            if is_buy:
-                mfe_pct = max(0.0, ((pos.high_water_price - pos.entry_price) / pos.entry_price) * 100.0)
-                lw = pos.low_water_price if pos.low_water_price > 0.0 else pos.entry_price
-                mae_pct = max(0.0, ((pos.entry_price - lw) / pos.entry_price) * 100.0)
-            else:
-                hw = pos.high_water_price if pos.high_water_price > 0.0 else pos.entry_price
-                mfe_pct = max(0.0, ((pos.entry_price - hw) / pos.entry_price) * 100.0)
-                lw = pos.low_water_price if pos.low_water_price > 0.0 else pos.entry_price
-                mae_pct = max(0.0, ((lw - pos.entry_price) / pos.entry_price) * 100.0)
+        mfe_pct, mae_pct = self._excursions(pos)
 
         exit_notional_inr = exit_order.price * pos.qty * pos.contract_value * self.usd_inr_rate
         vda_tds_stress_inr = compute_vda_tds_inr(

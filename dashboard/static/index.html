@@ -6,6 +6,7 @@
   <meta name="desk-token" content="__CSRF_TOKEN__" />
   <title>Crypto v2 — Delta Exchange India 24/7 Desk</title>
   <link rel="stylesheet" href="/static/dashboard.css" />
+  <link rel="stylesheet" href="/static/checkmate.css" />
 </head>
 <body>
   <div id="codeChangeBanner" class="code-change-banner hidden">
@@ -20,48 +21,54 @@
     </div>
   </div>
 
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">
-        <span id="brandDot" class="brand-dot"></span>
-        <span class="brand-title">Crypto v2</span>
+  <div class="sticky-header">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span id="brandDot" class="brand-dot"></span>
+          <span class="brand-title">Crypto v2</span>
+        </div>
+        <button id="btnCmdPalette" class="cmd-trigger" type="button" title="Command Palette (Cmd+K or /)">
+          <span>Jump...</span><kbd class="kbd">Cmd+K</kbd>
+        </button>
+        <span id="sessionRegimePill" class="pill pill-blue">24/7 · Loading roster…</span>
+        <span id="deskModePill" class="pill pill-green">24/7 Paper</span>
+        <span id="liveMirrorPill" class="pill pill-amber">Paper Only (Live Locked)</span>
+        <div id="tickerStrip" class="ticker-strip"></div>
       </div>
-      <button id="btnCmdPalette" class="cmd-trigger" type="button" title="Command Palette (Cmd+K or /)">
-        <span>Jump...</span><kbd class="kbd">Cmd+K</kbd>
-      </button>
-      <span id="sessionRegimePill" class="pill pill-blue">24/7 · Loading roster…</span>
-      <span id="deskModePill" class="pill pill-green">24/7 Paper</span>
-      <span id="liveMirrorPill" class="pill pill-amber">Paper Only (Live Locked)</span>
-      <div id="tickerStrip" class="ticker-strip"></div>
-    </div>
-    <div class="topbar-right">
-      <div class="topbar-right-row">
-        <button id="riskBlockChip" class="btn btn-sm btn-risk-chip hidden" type="button" title="New risk blocks logged — click to open Risk Block Logbook and dismiss">Risk Blocks: +0</button>
-        <button id="btnOpenDigest" class="btn btn-sm btn-digest" type="button" title="Open 24h EOD Quant Digest">24h Digest <span id="digestUnreadDot" class="digest-dot hidden"></span></button>
-        <button id="btnDensityToggle" class="btn btn-sm btn-ghost" type="button" title="Toggle Compact / Comfortable density">Compact</button>
-        <button id="btnTopbarRestart" class="btn btn-sm btn-ghost topbar-restart-btn" type="button" title="Restart Crypto v2 Desk (LaunchAgent KeepAlive)">Restart Desk</button>
+      <div class="topbar-right">
+        <div class="topbar-right-row">
+          <button id="riskBlockChip" class="btn btn-sm btn-risk-chip hidden" type="button" title="New risk blocks logged — click to open Risk Block Logbook and dismiss">Risk Blocks: +0</button>
+          <button id="btnOpenDigest" class="btn btn-sm btn-digest" type="button" title="Open 24h EOD Quant Digest">24h Digest <span id="digestUnreadDot" class="digest-dot hidden"></span></button>
+          <button id="btnDensityToggle" class="btn btn-sm btn-ghost" type="button" title="Toggle Compact / Comfortable density">Compact</button>
+          <button id="btnTopbarRestart" class="btn btn-sm btn-ghost topbar-restart-btn" type="button" title="Restart Crypto v2 Desk (LaunchAgent KeepAlive)">Restart Desk</button>
+        </div>
+        <div class="topbar-right-row">
+          <span id="lossCapPill" class="pill pill-muted">SL Cap (10%): -₹5,000</span>
+          <button id="btnFlattenAll" class="btn btn-sm btn-danger-subtle" type="button">Flatten All</button>
+          <span id="clockText" class="clock">--:--:-- UTC | --:--:-- IST</span>
+        </div>
       </div>
-      <div class="topbar-right-row">
-        <span id="lossCapPill" class="pill pill-muted">SL Cap (10%): -₹5,000</span>
-        <button id="btnFlattenAll" class="btn btn-sm btn-danger-subtle" type="button">Flatten All</button>
-        <span id="clockText" class="clock">--:--:-- UTC | --:--:-- IST</span>
-      </div>
-    </div>
-  </header>
+    </header>
 
-  <nav class="tabbar">
-    <button class="tab-btn active" data-tab="live" type="button">
-      Paper Trade <span id="badgeLive" class="tab-badge hidden" role="button" tabindex="0" title="Open Paper Positions — click to jump to open trades">0</span><span id="badgeShadow" class="tab-badge badge-shadow hidden" role="button" tabindex="0" title="Shadow A/B strategies monitored in isolated shadow_desk.db — click to inspect Shadow trades">0S</span>
-    </button>
-    <button class="tab-btn" data-tab="trades" type="button">Trade</button>
-    <button class="tab-btn" data-tab="mirror" type="button">
-      Delta (Live) <span id="badgeMirror" class="tab-badge hidden">0</span>
-    </button>
-    <button class="tab-btn" data-tab="analytics" type="button">Analytics</button>
-    <button class="tab-btn" data-tab="settings" type="button">Settings</button>
-  </nav>
+    <nav class="tabbar">
+      <button class="tab-btn active" data-tab="live" type="button">
+        Paper Trade <span id="badgeLive" class="tab-badge hidden" role="button" tabindex="0" title="Open Paper Positions — click to jump to open trades">0</span><span id="badgeShadow" class="tab-badge badge-shadow hidden" role="button" tabindex="0" title="Shadow A/B strategies monitored in isolated shadow_desk.db — click to inspect Shadow trades">0S</span>
+      </button>
+      <button class="tab-btn" data-tab="trades" type="button">Trade</button>
+      <button class="tab-btn" data-tab="mirror" type="button">
+        Delta (Live) <span id="badgeMirror" class="tab-badge hidden">0</span>
+      </button>
+      <button class="tab-btn" data-tab="analytics" type="button">Analytics</button>
+      <button class="tab-btn" data-tab="checkmate" type="button">Checkmate ML</button>
+      <button class="tab-btn" data-tab="settings" type="button">Settings</button>
+    </nav>
+  </div>
 
   <main class="main">
+    <section id="tab-checkmate" class="tab-panel" aria-label="Checkmate ML">
+      <div id="checkmatePanel" class="cm">Loading Checkmate…</div>
+    </section>
     <!-- TAB 1: PAPER TRADE -->
     <section id="tab-live" class="tab-panel active">
       <div class="spatial-hero-split">
@@ -310,6 +317,7 @@
             <button id="btnBookShadow" class="seg-btn" data-book="SHADOW" type="button">Shadow</button>
           </div>
         </div>
+        <div id="checkmateMlStrip" class="shadow-open-strip hidden"></div>
         <div id="shadowOpenStrip" class="shadow-open-strip hidden"></div>
         <div class="table-wrap">
           <table class="data-table single-line-trades">
@@ -440,6 +448,10 @@
 
     <!-- TAB 4: ANALYTICS -->
     <section id="tab-analytics" class="tab-panel">
+      <details class="card" open>
+        <summary style="cursor:pointer;padding:12px;font-weight:600">Strategy activity · Futures</summary>
+        <div id="strategyActivity" style="padding:0 12px 12px">Waiting for scanner data</div>
+      </details>
       <div class="card">
         <div class="card-head">
           <h3>Rejected signals · 24 hours</h3>
@@ -649,11 +661,12 @@
                 <th class="num">Profit Factor</th>
                 <th class="num">Expectancy</th>
                 <th class="num">Avg Slip (bps)</th>
+                <th class="num" title="Simulated Checkmate ML performance if the model traded (Net of Delta India fees, GST, slippage &amp; 8h funding)">Model Pred (Net)</th>
                 <th class="num">Net P&amp;L</th>
               </tr>
             </thead>
             <tbody id="edgeBody">
-              <tr><td colspan="8" class="empty-cell">No closed trades to slice yet.</td></tr>
+              <tr><td colspan="9" class="empty-cell">No closed trades to slice yet.</td></tr>
             </tbody>
           </table>
         </div>
@@ -701,6 +714,32 @@
         <div class="card card-muted-hover" style="margin-bottom:0">
           <div class="card-head"><h3>Delta Exchange India Fee Schedules</h3></div>
           <div id="feeScheduleGrid" class="kv-grid-2"></div>
+        </div>
+      </div>
+
+      <div class="card card-muted-hover">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h3>ML Performance &amp; Calibration</h3>
+            <span id="mlVerdictPill" class="pill pill-muted">Loading…</span>
+          </div>
+          <span id="mlMetaSubPill" class="pill pill-muted">Meta-Filter (LGBM + ARF + ACI) · PaperBrain</span>
+        </div>
+        <div id="mlStatusGrid" class="kv-grid"></div>
+        <div id="mlSymbolWrap" class="table-wrap hidden" style="margin-top:12px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th class="num">Resolved</th>
+                <th class="num">Model Brier</th>
+                <th class="num">Beta(4,4) Base</th>
+                <th class="num">Edge</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="mlSymbolBody"></tbody>
+          </table>
         </div>
       </div>
 
@@ -820,6 +859,7 @@
 
   <div id="toastBox" class="toast hidden"></div>
   <script src="/static/charts.js"></script>
+  <script src="/static/checkmate.js"></script>
   <script src="/static/dashboard.js"></script>
 </body>
 </html>

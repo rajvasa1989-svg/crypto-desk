@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,9 +51,10 @@ def _acquire_desk_lock(data_dir: Path) -> IO[str]:
 
 def _is_desk_worker_pid(pid: int) -> bool:
     """Verify PID still belongs to a desk/granian Python process before signaling (prevents PID-reuse kill)."""
+    ps_bin = shutil.which("ps") or "/bin/ps"
     try:
-        res = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+        res = subprocess.run(  # noqa: S603  # fixed ps binary and integer PID
+            [ps_bin, "-p", str(int(pid)), "-o", "command="],
             capture_output=True,
             text=True,
             timeout=2.0,
@@ -103,58 +105,60 @@ def _terminate_stale_engine(data_dir: Path, wait_sec: float = 3.0) -> None:
             time.sleep(0.1)
 
 
+def _handle_restart_command(data_dir: Path) -> dict[str, Any]:
+    parent = os.getppid()
+    if parent <= 1:
+        return {"status": "error", "detail": "Desk supervisor process unavailable"}
+    if os.getenv("CRYPTO_GRANIAN_SUPERVISOR") != str(parent):
+        return {"status": "error", "detail": "Restart requires launching via run_desk.py supervisor"}
+    restart_flag = _restart_flag_path(data_dir)
+    restart_flag.parent.mkdir(parents=True, exist_ok=True)
+    restart_flag.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    logging.info(
+        "Dashboard requested graceful desk restart via supervisor %d (launchagent=%s)",
+        parent,
+        _is_launchagent(),
+    )
+    # Let the POST finish and existing one-second SSE generators drain
+    # before Granian stops servicing the event loop.
+    os.kill(parent, 0)
+    asyncio.get_running_loop().call_later(2.0, os.kill, parent, signal.SIGTERM)
+    return {"status": "restarting"}
+
+
+def _on_engine_exit(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logging.critical("Fatal CryptoDeskDaemon engine crash; triggering supervisor shutdown", exc_info=exc)
+    else:
+        logging.critical("CryptoDeskDaemon.run_forever() exited unexpectedly; triggering supervisor shutdown")
+    target_pid = os.getpid()
+    parent = os.getppid()
+    if parent > 1 and os.getenv("CRYPTO_GRANIAN_SUPERVISOR") == str(parent):
+        target_pid = parent
+    try:
+        os.kill(target_pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
 def build_desk_asgi_app() -> FastAPI:
     """Granian ASGI factory hosting both the 24/7 Delta engine and Port 8503 cockpit."""
     settings = load_settings()
     daemon = CryptoDeskDaemon(settings=settings)
     daemon.acquire_engine_lock()
+    data_dir = Path(settings.data_dir or ROOT_DIR / "data")
 
     def handle_command(cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if cmd != "restart_desk":
-            return daemon.handle_command(cmd, payload)
-        parent = os.getppid()
-        if parent <= 1:
-            return {"status": "error", "detail": "Desk supervisor process unavailable"}
-        if os.getenv("CRYPTO_GRANIAN_SUPERVISOR") == str(parent):
-            restart_flag = _restart_flag_path(Path(settings.data_dir or ROOT_DIR / "data"))
-            restart_flag.parent.mkdir(parents=True, exist_ok=True)
-            restart_flag.write_text(f"{os.getpid()}\n", encoding="utf-8")
-            logging.info(
-                "Dashboard requested graceful desk restart via supervisor %d (launchagent=%s)",
-                parent,
-                _is_launchagent(),
-            )
-            # Let the POST finish and existing one-second SSE generators drain
-            # before Granian stops servicing the event loop.
-            os.kill(parent, 0)
-            asyncio.get_running_loop().call_later(2.0, os.kill, parent, signal.SIGTERM)
-            return {"status": "restarting"}
-        return {
-            "status": "error",
-            "detail": "Restart requires launching via run_desk.py supervisor",
-        }
+        if cmd == "restart_desk":
+            return _handle_restart_command(data_dir)
+        return daemon.handle_command(cmd, payload)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         engine_task = asyncio.create_task(daemon.run_forever())
-
-        def _on_engine_exit(task: asyncio.Task[Any]) -> None:
-            if task.cancelled():
-                return
-            exc = task.exception()
-            if exc is not None:
-                logging.critical("Fatal CryptoDeskDaemon engine crash; triggering supervisor shutdown", exc_info=exc)
-            else:
-                logging.critical("CryptoDeskDaemon.run_forever() exited unexpectedly; triggering supervisor shutdown")
-            target_pid = os.getpid()
-            parent = os.getppid()
-            if parent > 1 and os.getenv("CRYPTO_GRANIAN_SUPERVISOR") == str(parent):
-                target_pid = parent
-            try:
-                os.kill(target_pid, signal.SIGTERM)
-            except OSError:
-                pass
-
         engine_task.add_done_callback(_on_engine_exit)
         try:
             yield
@@ -228,7 +232,7 @@ def run_desk_main() -> None:
             return
         exec_args = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
         logging.info("Restart requested in standalone mode; re-execing %s", exec_args)
-        os.execv(sys.executable, exec_args)
+        os.execv(sys.executable, exec_args)  # noqa: S606  # intentional standalone self-restart
 
 
 if __name__ == "__main__":

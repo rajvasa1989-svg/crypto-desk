@@ -20,6 +20,7 @@ Ported and adapted from the reference TypeScript architecture for Delta Exchange
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from core.models import BookSnapshot, ContractSpec, Position
 from core.store import DeskStore
 from execution.paper_broker import calculate_delta_charges
 from feed.market_flow import FlowSnapshot
+
+logger = logging.getLogger(__name__)
 
 BRAIN_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS brain_entries (
@@ -431,8 +434,8 @@ class PaperBrain:
                     self.enabled = bool(val["enabled"])
                 elif isinstance(val, bool):
                     self.enabled = val
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("PaperBrain enabled flag hydration skipped: %s", exc)
 
     def set_enabled(self, enabled: bool, *, ts_ms: int) -> bool:
         self.enabled = bool(enabled)
@@ -546,23 +549,6 @@ class PaperBrain:
             self._error = str(exc)[:180]
         return entry_payload
 
-    def profit_lock_for(self, position_id: str) -> float:
-        if not self.enabled or self._error:
-            return 0.0
-        entry = self._active.get(position_id)
-        if not entry:
-            return 0.0
-        return float(entry.get("lock") or 0.0)
-
-    def can_scale_position(self, position_id: str, *, frozen: bool = False) -> bool:
-        if not self.enabled or self._error or frozen:
-            return False
-        entry = self._active.get(position_id)
-        if not entry or float(entry.get("factor") or 0.0) != 1.0:
-            return False
-        sid = str((entry.get("p") or {}).get("strategy_id") or "")
-        return self.plan(sid, frozen=frozen).factor == 1.0
-
     def record_tick(
         self,
         pos: Position,
@@ -639,6 +625,106 @@ class PaperBrain:
             (position_id,),
         )
 
+    def _load_completed_futures_outcomes(self) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        raw_trades = self.store.query(
+            "SELECT position_id, strategy_id, net_pnl, qty, exit_reason, closed_ts_ms "
+            "FROM trades WHERE instrument_type = 'FUTURES' ORDER BY closed_ts_ms ASC"
+        )
+        by_pid: dict[str, dict[str, Any]] = {}
+        partials_by_pid: dict[str, list[dict[str, Any]]] = {}
+        for tr in raw_trades:
+            raw_pid = str(tr.get("position_id") or "")
+            if not raw_pid:
+                continue
+            er = str(tr.get("exit_reason") or "").upper()
+            is_partial = raw_pid.endswith(":partial") or er in {"PARTIAL_TP", "PARTIAL_TP1"}
+            base_pid = raw_pid[: -len(":partial")] if raw_pid.endswith(":partial") else raw_pid
+            if is_partial:
+                partials_by_pid.setdefault(base_pid, []).append(
+                    {"ts": int(tr["closed_ts_ms"]), "net": float(tr["net_pnl"])}
+                )
+            rec = by_pid.setdefault(
+                base_pid,
+                {
+                    "id": base_pid,
+                    "strategy": str(tr.get("strategy_id") or ""),
+                    "net": 0.0,
+                    "qty": 0,
+                    "closed": 0,
+                    "has_final": False,
+                    "has_manual": False,
+                },
+            )
+            rec["net"] += float(tr["net_pnl"])
+            rec["qty"] += int(tr["qty"])
+            rec["closed"] = max(rec["closed"], int(tr["closed_ts_ms"]))
+            rec["has_manual"] = rec["has_manual"] or er.startswith("MANUAL")
+            rec["has_final"] = rec["has_final"] or (not is_partial)
+        outcomes = [r for r in by_pid.values() if r["has_final"] and not r["has_manual"] and r["strategy"]]
+        outcomes.sort(key=lambda r: (r["closed"], r["id"]), reverse=True)
+        return outcomes, partials_by_pid
+
+    def _resolve_trial_spec(self, p_meta: dict[str, Any]) -> ContractSpec | None:
+        ikey = str(p_meta.get("instrument_key") or "")
+        spec_obj = self._spec_resolver(ikey) if (self._spec_resolver is not None and ikey) else None
+        if spec_obj is not None or not p_meta.get("underlying"):
+            return spec_obj
+        u_sym = str(p_meta.get("underlying") or "").upper()
+        return ContractSpec(
+            instrument_key=ikey or f"DELTA:{u_sym}USD",
+            trading_symbol=f"{u_sym}USD",
+            exchange="DELTA",
+            instrument_type=str(p_meta.get("instrument_type") or "FUTURES").upper(),
+            underlying=u_sym,
+            lot_size=1,
+            tick_size=0.01,
+            contract_value=float(p_meta.get("contract_value") or 0.001),
+        )
+
+    def _evaluate_outcome_trials(
+        self, outcomes: list[dict[str, Any]], partials_by_pid: dict[str, list[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        trials: list[dict[str, Any]] = []
+        for row in outcomes:
+            pid = str(row["id"])
+            saved = self.store.query("SELECT data FROM brain_trials WHERE id = ? LIMIT 1", (pid,))
+            if saved:
+                trials.append(json.loads(str(saved[0]["data"])))
+                continue
+            entry_rows = self.store.query("SELECT data FROM brain_entries WHERE id = ? LIMIT 1", (pid,))
+            if not entry_rows:
+                continue
+            entry_obj = json.loads(str(entry_rows[0]["data"]))
+            trial = replay_position_profit_lock(
+                entry_obj,
+                self.get_ticks(pid),
+                row,
+                partials_by_pid.get(pid, []),
+                spec=self._resolve_trial_spec(entry_obj.get("p") or {}),
+            )
+            self.store.execute(
+                "INSERT OR REPLACE INTO brain_trials (id, ts, data) VALUES (?, ?, ?)",
+                (pid, int(row["closed"]), json.dumps(trial, separators=(",", ":"))),
+            )
+            trials.append(trial)
+        return trials
+
+    def _rebuild_observation_predictor(
+        self, outcomes: list[dict[str, Any]], eligible_ids: set[str]
+    ) -> ObservationOutcomeModel:
+        predictor = ObservationOutcomeModel()
+        for row in reversed(outcomes):
+            pid = str(row["id"])
+            if pid not in eligible_ids:
+                continue
+            e_rows = self.store.query("SELECT data FROM brain_entries WHERE id = ? LIMIT 1", (pid,))
+            if not e_rows:
+                continue
+            fc = json.loads(str(e_rows[0]["data"])).get("forecast")
+            if isinstance(fc, dict):
+                predictor.observe(fc, float(row["net"]))
+        return predictor
+
     def refresh(self, *, recount: bool = True) -> None:
         """Rebuild Bayesian strategy models, cached replays, and observation-only Brier scores."""
         try:
@@ -651,122 +737,22 @@ class PaperBrain:
             self._latest_ts_ms = int(l_rows[0]["ts"]) if l_rows else 0
 
             self._models.clear()
-            self._active.clear()
-            for row in self.store.query(
-                "SELECT e.id, e.data FROM brain_entries e JOIN positions p ON p.position_id = e.id"
-            ):
-                self._active[str(row["id"])] = json.loads(str(row["data"]))
-
-            # Aggregate completed automatic PAPER FUTURES positions (exclude manual exits)
-            raw_trades = self.store.query(
-                "SELECT position_id, strategy_id, net_pnl, qty, exit_reason, closed_ts_ms "
-                "FROM trades WHERE instrument_type = 'FUTURES' ORDER BY closed_ts_ms ASC"
-            )
-            by_pid: dict[str, dict[str, Any]] = {}
-            partials_by_pid: dict[str, list[dict[str, Any]]] = {}
-            for tr in raw_trades:
-                raw_pid = str(tr.get("position_id") or "")
-                if not raw_pid:
-                    continue
-                is_partial = raw_pid.endswith(":partial") or str(tr.get("exit_reason") or "").upper() in {
-                    "PARTIAL_TP",
-                    "PARTIAL_TP1",
-                }
-                base_pid = raw_pid[: -len(":partial")] if raw_pid.endswith(":partial") else raw_pid
-                er = str(tr.get("exit_reason") or "").upper()
-                if is_partial:
-                    partials_by_pid.setdefault(base_pid, []).append(
-                        {"ts": int(tr["closed_ts_ms"]), "net": float(tr["net_pnl"])}
-                    )
-                rec = by_pid.setdefault(
-                    base_pid,
-                    {
-                        "id": base_pid,
-                        "strategy": str(tr.get("strategy_id") or ""),
-                        "net": 0.0,
-                        "qty": 0,
-                        "closed": 0,
-                        "has_final": False,
-                        "has_manual": False,
-                    },
+            self._active = {
+                str(row["id"]): json.loads(str(row["data"]))
+                for row in self.store.query(
+                    "SELECT e.id, e.data FROM brain_entries e JOIN positions p ON p.position_id = e.id"
                 )
-                rec["net"] += float(tr["net_pnl"])
-                rec["qty"] += int(tr["qty"])
-                rec["closed"] = max(rec["closed"], int(tr["closed_ts_ms"]))
-                if er.startswith("MANUAL"):
-                    rec["has_manual"] = True
-                if not is_partial:
-                    rec["has_final"] = True
-
-            outcomes = [
-                r
-                for r in by_pid.values()
-                if r["has_final"] and not r["has_manual"] and r["strategy"]
-            ]
-            outcomes.sort(key=lambda r: (r["closed"], r["id"]), reverse=True)
-
-            trials: list[dict[str, Any]] = []
-            for row in outcomes:
-                pid = str(row["id"])
-                saved = self.store.query("SELECT data FROM brain_trials WHERE id = ? LIMIT 1", (pid,))
-                if saved:
-                    trials.append(json.loads(str(saved[0]["data"])))
-                    continue
-                entry_rows = self.store.query("SELECT data FROM brain_entries WHERE id = ? LIMIT 1", (pid,))
-                if not entry_rows:
-                    continue
-                entry_obj = json.loads(str(entry_rows[0]["data"]))
-                p_meta = entry_obj.get("p") or {}
-                ikey = str(p_meta.get("instrument_key") or "")
-                spec_obj = self._spec_resolver(ikey) if (self._spec_resolver is not None and ikey) else None
-                if spec_obj is None and p_meta.get("underlying"):
-                    u_sym = str(p_meta.get("underlying") or "").upper()
-                    itype = str(p_meta.get("instrument_type") or "FUTURES").upper()
-                    cv_val = float(p_meta.get("contract_value") or 0.001)
-                    spec_obj = ContractSpec(
-                        instrument_key=ikey or f"DELTA:{u_sym}USD",
-                        trading_symbol=f"{u_sym}USD",
-                        exchange="DELTA",
-                        instrument_type=itype,
-                        underlying=u_sym,
-                        lot_size=1,
-                        tick_size=0.01,
-                        contract_value=cv_val,
-                    )
-                trial = replay_position_profit_lock(
-                    entry_obj,
-                    self.get_ticks(pid),
-                    row,
-                    partials_by_pid.get(pid, []),
-                    spec=spec_obj,
-                )
-                self.store.execute(
-                    "INSERT OR REPLACE INTO brain_trials (id, ts, data) VALUES (?, ?, ?)",
-                    (pid, int(row["closed"]), json.dumps(trial, separators=(",", ":"))),
-                )
-                trials.append(trial)
-
+            }
+            outcomes, partials_by_pid = self._load_completed_futures_outcomes()
+            trials = self._evaluate_outcome_trials(outcomes, partials_by_pid)
             eligible_ids = {str(t["id"]) for t in trials if t.get("clean")}
-            predictor = ObservationOutcomeModel()
-            for row in reversed(outcomes):
-                pid = str(row["id"])
-                if pid not in eligible_ids:
-                    continue
-                e_rows = self.store.query("SELECT data FROM brain_entries WHERE id = ? LIMIT 1", (pid,))
-                if not e_rows:
-                    continue
-                entry_obj = json.loads(str(e_rows[0]["data"]))
-                fc = entry_obj.get("forecast")
-                if isinstance(fc, dict):
-                    predictor.observe(fc, float(row["net"]))
-            self._predictor = predictor
+            self._predictor = self._rebuild_observation_predictor(outcomes, eligible_ids)
             self._recent_trials = trials[:10]
-
-            sids = sorted({str(r["strategy"]) for r in outcomes})
-            for sid in sids:
-                s_hist = [r for r in outcomes if r["strategy"] == sid]
-                s_trials = [t for t in trials if t.get("strategy") == sid]
-                self._models[sid] = compute_bayesian_plan(s_hist, s_trials)
+            for sid in sorted({str(r["strategy"]) for r in outcomes}):
+                self._models[sid] = compute_bayesian_plan(
+                    [r for r in outcomes if r["strategy"] == sid],
+                    [t for t in trials if t.get("strategy") == sid],
+                )
             self._error = ""
         except Exception as exc:
             self._error = str(exc)[:180]

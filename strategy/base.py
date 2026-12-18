@@ -67,6 +67,7 @@ class StrategyRegistry:
     def __init__(self) -> None:
         self._strategies: dict[str, Strategy] = {}
         self._enabled: set[str] = set()
+        self.candle_counts: dict[str, tuple[int, int, int]] = {}
         self.dispatch_errors: deque[tuple[str, str, str]] = deque(maxlen=500)
 
     def register(self, strategy: Strategy, *, enabled: bool = True) -> None:
@@ -78,6 +79,7 @@ class StrategyRegistry:
             self._enabled.add(sid)
 
     def unregister(self, strategy_id: str) -> None:
+        self.candle_counts.pop(strategy_id, None)
         self._strategies.pop(strategy_id, None)
         self._enabled.discard(strategy_id)
 
@@ -127,7 +129,12 @@ class StrategyRegistry:
         signals: list[Signal] = []
         for sid in sorted(self._enabled):
             try:
-                sig = self._strategies[sid].on_candle(candle)
+                strategy = self._strategies[sid]
+                sig = strategy.on_candle(candle)
+                if (candle.instrument_key == getattr(strategy, "perp_key", None)
+                        and candle.timeframe_sec == getattr(strategy, "timeframe_sec", None)):
+                    bars, emitted, _ = self.candle_counts.get(sid, (0, 0, 0))
+                    self.candle_counts[sid] = (bars + 1, emitted + int(sig is not None), candle.ts_ms)
             except Exception as exc:
                 logger.exception("Strategy %s failed in on_candle", sid)
                 self.dispatch_errors.append((sid, "on_candle", str(exc)))

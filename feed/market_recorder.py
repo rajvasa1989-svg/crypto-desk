@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from core.models import BookSnapshot, Candle, Tick
+from core.utils import atomic_replace_via_temp
 
 logger = logging.getLogger(__name__)
 _PARQUET_IO_LOCK = threading.Lock()
@@ -99,17 +99,7 @@ def _append_parquet_rows(path: Path, schema: pa.Schema, rows: list[dict[str, Any
                 combined = new_table
         else:
             combined = new_table
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-        os.close(fd)
-        try:
-            pq.write_table(combined, tmp_name, compression="zstd")
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_replace_via_temp(path, lambda tmp_path: pq.write_table(combined, str(tmp_path), compression="zstd"))
 
 
 class MarketDataRecorder:

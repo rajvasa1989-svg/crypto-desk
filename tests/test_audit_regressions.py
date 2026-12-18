@@ -127,17 +127,77 @@ def test_position_book_ignores_poison_ltp_and_respects_auto_be_zero(tmp_path: Pa
         ts_ms=ts + 1,
         exit_plan=ExitPlan(sl_pct=0.01, target_pct=0.10, auto_be_r=None, trail_activate_pct=0.0),
     )
-    eth_spec = ContractSpec(
-        instrument_key="DELTA_PERP:ETHUSD",
-        exchange="DELTA_INDIA",
-        underlying="ETH",
-        trading_symbol="ETHUSD",
-        instrument_type="FUTURES",
-        contract_value=1.0,
-    )
+    from tests._factories import make_perp_spec
+
+    eth_spec = make_perp_spec("ETH", contract_value=1.0)
     pos_def_be = pb.open_position(sig_def, ord_def, spec=eth_spec)
     assert pb.mark_to_market("DELTA_PERP:ETHUSD", 101.5, ts + 2000) == []
     assert pos_def_be.stop_price is not None and pos_def_be.stop_price >= 100.0
+
+
+def test_stage2_futures_trail_tightens_at_1_5x_activate(tmp_path: Path) -> None:
+    store = DeskStore(tmp_path / "stage2.db")
+    pb = PositionBook(store)
+    ts = now_ms()
+    from tests._factories import make_perp_spec
+
+    # Futures: sl=2%, act=1%, step=0.5% -> Stage 1 uses 0.5%, Stage 2 (>=1.5% MFE) tightens to 0.325%
+    sig_fut, ord_fut = _make_signal_and_order(
+        strategy_id="doge_fut_vol_squeeze",
+        underlying="DOGE",
+        instrument_key="DELTA_PERP:DOGEUSD",
+        price=100.0,
+        ts_ms=ts,
+        exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.06, auto_be_r=0.0, trail_activate_pct=0.01, trail_step_pct=0.005),
+    )
+    pos_fut = pb.open_position(sig_fut, ord_fut, spec=make_perp_spec("DOGE", contract_value=1.0))
+
+    # Stage 1: +1.2% MFE (< 1.5x act) -> full 0.5% step
+    assert pb.mark_to_market("DELTA_PERP:DOGEUSD", 101.2, ts + 1000) == []
+    assert pos_fut.trail_active is True
+    assert pos_fut.stop_price == pytest.approx(round(101.2 * (1.0 - 0.005), 6))
+
+    # Stage 2: +2.0% MFE (>= 1.5x act) -> tightened 0.325% step
+    assert pb.mark_to_market("DELTA_PERP:DOGEUSD", 102.0, ts + 2000) == []
+    assert pos_fut.stop_price == pytest.approx(round(102.0 * (1.0 - 0.005 * 0.65), 6))
+
+    # Options remain untouched at full trail_step_pct
+    opt_spec = ContractSpec(
+        instrument_key="DELTA_OPT:C-BTC-48000-181226",
+        exchange="DELTA_INDIA",
+        underlying="BTC",
+        trading_symbol="C-BTC-48000-181226",
+        instrument_type="OPTIONS",
+        contract_value=0.001,
+    )
+    sig_opt = Signal(
+        signal_id="sig_opt_stage2",
+        strategy_id="btc_opt_gamma_squeeze",
+        instrument_key=opt_spec.instrument_key,
+        side="BUY",
+        qty=1,
+        ref_price=100.0,
+        ts_ms=ts,
+        exit_plan=ExitPlan(sl_pct=0.30, target_pct=0.80, auto_be_r=0.0, trail_activate_pct=0.20, trail_step_pct=0.10),
+        underlying="BTC",
+        direction="BULL",
+        instrument_type="OPTIONS",
+    )
+    ord_opt = Order(
+        order_id="ord_opt_stage2",
+        signal_id=sig_opt.signal_id,
+        instrument_key=opt_spec.instrument_key,
+        side="BUY",
+        qty=1,
+        price=100.0,
+        charges=1.0,
+        status="FILLED",
+        ts_ms=ts,
+        ref_price=100.0,
+    )
+    pos_opt = pb.open_position(sig_opt, ord_opt, spec=opt_spec)
+    assert pb.mark_to_market(opt_spec.instrument_key, 140.0, ts + 2000) == []
+    assert pos_opt.stop_price == pytest.approx(round(140.0 * (1.0 - 0.10), 6))
 
 
 def test_delta_live_mirror_sets_deterministic_client_order_id(tmp_path: Path) -> None:
@@ -158,16 +218,14 @@ def test_delta_live_mirror_sets_deterministic_client_order_id(tmp_path: Path) ->
         return {"result": {"id": "broker_123"}}
 
     mirror._signed_request = fake_signed_request  # type: ignore[method-assign]
+    from tests._factories import btc_mirror_order_kwargs
+
     res = mirror.mirror_order(
-        paper_ref_id="ord_abcdef1234567890_very_long_ref_suffix",
-        product_id=27,
-        instrument_key="DELTA_PERP:BTCUSD",
-        underlying="BTC",
-        instrument_type="FUTURES",
-        strategy_id="btc_fut_trend_breakout",
-        side="BUY",
-        paper_qty=2,
-        price=70000.0,
+        **btc_mirror_order_kwargs(
+            paper_ref_id="ord_abcdef1234567890_very_long_ref_suffix",
+            paper_qty=2,
+            price=70000.0,
+        )
     )
     assert res["status"] == "SUBMITTED"
     assert len(captured) == 1
@@ -265,14 +323,9 @@ def test_daemon_close_position_syncs_utc_day_before_booking_pnl(tmp_path: Path) 
         ts_ms=ts,
         exit_plan=ExitPlan(sl_pct=0.02, target_pct=0.04),
     )
-    eth_spec = ContractSpec(
-        instrument_key="DELTA_PERP:ETHUSD",
-        exchange="DELTA_INDIA",
-        underlying="ETH",
-        trading_symbol="ETHUSD",
-        instrument_type="FUTURES",
-        contract_value=1.0,
-    )
+    from tests._factories import make_perp_spec
+
+    eth_spec = make_perp_spec("ETH", contract_value=1.0)
     pos = daemon.position_book.open_position(sig_open, ord_open, spec=eth_spec)
     daemon.position_book.mark_to_market("DELTA_PERP:ETHUSD", 102.0, ts + 1000)
 
@@ -334,14 +387,9 @@ def test_shadow_signal_enforces_btc_gate_parity(tmp_path: Path) -> None:
         direction="BULL",
         instrument_type="FUTURES",
     )
-    eth_spec = ContractSpec(
-        instrument_key="DELTA_PERP:ETHUSD",
-        exchange="DELTA_INDIA",
-        underlying="ETH",
-        trading_symbol="ETHUSD",
-        instrument_type="FUTURES",
-        contract_value=0.01,
-    )
+    from tests._factories import make_perp_spec
+
+    eth_spec = make_perp_spec("ETH", contract_value=0.01)
     pos_blk, reason_blk = daemon._process_shadow_signal(sig_blocked, eth_spec, None, 5.0, ts)
     assert pos_blk is None
     assert reason_blk == "BTC_1H_BEAR_BLOCK"
@@ -481,11 +529,7 @@ def test_delta_live_mirror_fail_closed_guards(tmp_path: Path, monkeypatch: Any) 
         m_http._signed_request("GET", "/v2/wallet/balances")
 
     class _FakeResp(io.BytesIO):
-        def __enter__(self) -> _FakeResp:
-            return self
-
-        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-            self.close()
+        pass
 
     m = DeltaLiveMirror(store, api_key="k", api_secret="s", paused=False)
     oversized = b"{" + b" " * (MAX_MIRROR_RESPONSE_BYTES + 10) + b"}"
@@ -625,11 +669,7 @@ def test_store_utils_feed_and_resolver_hardening(tmp_path: Path, monkeypatch: An
     assert _parse_int(True, 3) == 3
 
     class _FakeResp(io.BytesIO):
-        def __enter__(self) -> _FakeResp:
-            return self
-
-        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-            self.close()
+        pass
 
     r_http = DeltaProductResolver(rest_base_url="http://example.invalid")
     with pytest.raises(ValueError, match="https://"):
@@ -949,9 +989,9 @@ def test_sizing_notional_cap_clamp_and_shadow_isolation(tmp_path: Path) -> None:
     q_half = daemon._size_signal_for_capital(sig_half, btc_spec, is_shadow=True).qty
     q_over = daemon._size_signal_for_capital(sig_over, btc_spec, is_shadow=True).qty
 
-    # 1.5x notional cap on ₹50,000 = ₹75,000 -> at $47,000 (₹3,995/lot), max 18 lots (not 37-38)
-    assert q_full == 18
-    assert q_half == 9
+    # 3.0x notional cap on ₹50,000 = ₹150,000 -> at $47,000 (₹3,995/lot), max 37 lots
+    assert q_full == 37
+    assert q_half == 18
     assert q_over <= q_full
 
     # Saturate MAIN position_book margin; SHADOW sizing must stay isolated and unaffected

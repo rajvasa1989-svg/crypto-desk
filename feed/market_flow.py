@@ -56,20 +56,11 @@ class MarketFlow:
     buy/sell imbalance >= 20%.
     """
 
-    BAR_TFS: tuple[int, ...] = (300, 900, 3600, 7200, 14400)
-
     def __init__(self) -> None:
         self._points: deque[_FlowBucket] = deque()
-        self._bars: dict[int, dict[int, float]] = {}
         self._last_trade_ms: int = 0
         self._last_oi_ms: int = 0
         self._start_ms: int = 0
-
-    def reset_window(self) -> None:
-        self._points.clear()
-        self._start_ms = 0
-        self._last_trade_ms = 0
-        self._last_oi_ms = 0
 
     def _bucket_for(self, ts_ms: int) -> _FlowBucket:
         bucket = int(ts_ms // 10_000)
@@ -111,16 +102,6 @@ class MarketFlow:
             pt.buy += float(size)
         elif role in {"m", "maker"}:
             pt.sell += float(size)
-        for tf in self.BAR_TFS:
-            key = (ex_ms // (tf * 1000)) * tf * 1000
-            tf_map = self._bars.setdefault(tf, {})
-            tf_map[key] = tf_map.get(key, 0.0) + float(size)
-            stale_keys = [k for k in tf_map if k < key - tf * 1000]
-            for sk in stale_keys:
-                tf_map.pop(sk, None)
-
-    def bar_volume(self, tf_sec: int, bar_start_ms: int) -> float:
-        return self._bars.get(int(tf_sec), {}).get(int(bar_start_ms), 0.0)
 
     def snapshot(self, now_ts_ms: int) -> FlowSnapshot:
         cutoff = int(now_ts_ms // 10_000)

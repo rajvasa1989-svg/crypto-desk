@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,79 @@ from feed.delta_resolver import DeltaProductResolver
 from strategy.base import StrategyRegistry
 from strategy.loader import DynamicPluginManager
 
+logger = logging.getLogger(__name__)
+
+
+def _parse_replay_book(ikey: str, ts_ms: int, row: dict[str, Any]) -> BookSnapshot | None:
+    raw_bids = row.get("l2_bids_json")
+    raw_asks = row.get("l2_asks_json")
+    if not raw_bids or not raw_asks or raw_bids == "[]" or raw_asks == "[]":
+        return None
+    try:
+        b_lvls = json.loads(str(raw_bids))
+        a_lvls = json.loads(str(raw_asks))
+        if b_lvls and a_lvls:
+            return BookSnapshot(
+                instrument_key=ikey,
+                ts_ms=ts_ms,
+                bid_prices=tuple(float(lv[0]) for lv in b_lvls),
+                bid_qtys=tuple(int(lv[1]) for lv in b_lvls),
+                ask_prices=tuple(float(lv[0]) for lv in a_lvls),
+                ask_qtys=tuple(int(lv[1]) for lv in a_lvls),
+            )
+    except Exception as exc:
+        logger.debug("Skipping malformed replay L2 book for %s: %s", ikey, exc)
+    return None
+
+
+def _apply_replay_funding(
+    dt_utc: datetime,
+    book_mgr: PositionBook,
+    latest_funding_rates: dict[str, float],
+    last_funding_slot_by_key: dict[str, str],
+) -> None:
+    if dt_utc.hour not in FUNDING_HOURS_UTC or dt_utc.minute != 0:
+        return
+    slot = f"{dt_utc.date().isoformat()}T{dt_utc.hour:02d}"
+    for open_pos in book_mgr.all_positions():
+        if open_pos.instrument_type != "FUTURES":
+            continue
+        ikey = open_pos.instrument_key
+        if last_funding_slot_by_key.get(ikey) == slot:
+            continue
+        fr = latest_funding_rates.get(ikey, 0.0)
+        if fr != 0.0:
+            book_mgr.apply_funding_settlement(ikey, fr)
+            last_funding_slot_by_key[ikey] = slot
+
+
+def _close_mtm_positions(
+    book_mgr: PositionBook,
+    broker: PaperBroker,
+    resolver: DeltaProductResolver,
+    gate: RiskGate,
+    latest_books: dict[str, BookSnapshot],
+    ikey: str,
+    price: float,
+    ts_ms: int,
+) -> None:
+    for pos, reason in book_mgr.mark_to_market(ikey, price, ts_ms):
+        tr = book_mgr.close_position(
+            pos.position_id,
+            broker.execute_exit(
+                instrument_key=pos.instrument_key,
+                side=pos.side,
+                qty=pos.qty,
+                ref_price=price,
+                ts_ms=ts_ms,
+                spec=resolver.get_spec(pos.instrument_key),
+                book=latest_books.get(pos.instrument_key),
+            ),
+            reason,
+        )
+        if tr is not None:
+            gate.record_realized_pnl(tr.net_pnl, strategy_id=tr.strategy_id)
+
 
 def replay_recorded_day(
     *,
@@ -34,11 +108,10 @@ def replay_recorded_day(
     candles = pq.read_table(c_path).to_pylist() if c_path.is_file() else []
     snaps = pq.read_table(s_path).to_pylist() if s_path.is_file() else []
 
-    timeline: list[tuple[int, int, dict[str, Any]]] = []
-    for r in snaps:
-        timeline.append((int(r["ts_ms"]), 0, r))
-    for r in candles:
-        timeline.append((int(r["ts_ms"]), 1, r))
+    timeline: list[tuple[int, int, dict[str, Any]]] = [
+        *((int(r["ts_ms"]), 0, r) for r in snaps),
+        *((int(r["ts_ms"]), 1, r) for r in candles),
+    ]
     timeline.sort(key=lambda item: (item[0], item[1]))
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -51,12 +124,7 @@ def replay_recorded_day(
     gate.sync_utc_day(utc_day)
     pm = DynamicPluginManager(registry, plugins_dir=plugins_dir, has_open_position=book_mgr.has_open_for_strategy)
     for spec in resolver.all_perpetuals().values():
-        pm.bind_underlying(
-            spec.underlying,
-            perp_key=spec.instrument_key,
-            qty=1,
-            perp_qty=1,
-        )
+        pm.bind_underlying(spec.underlying, perp_key=spec.instrument_key, qty=1, perp_qty=1)
 
     latest_spreads: dict[str, float] = {}
     latest_books: dict[str, BookSnapshot] = {}
@@ -86,54 +154,14 @@ def replay_recorded_day(
             latest_spreads[tick.instrument_key] = float(row.get("spread_bps") or 4.0)
             if tick.funding_rate:
                 latest_funding_rates[tick.instrument_key] = float(tick.funding_rate)
-        if dt_utc.hour in FUNDING_HOURS_UTC and dt_utc.minute == 0:
-            slot = f"{dt_utc.date().isoformat()}T{dt_utc.hour:02d}"
-            for open_pos in book_mgr.all_positions():
-                if open_pos.instrument_type != "FUTURES":
-                    continue
-                ikey = open_pos.instrument_key
-                if last_funding_slot_by_key.get(ikey) == slot:
-                    continue
-                fr = latest_funding_rates.get(ikey, 0.0)
-                if fr != 0.0:
-                    book_mgr.apply_funding_settlement(ikey, fr)
-                    last_funding_slot_by_key[ikey] = slot
-        if kind == 0:
-            raw_bids = row.get("l2_bids_json")
-            raw_asks = row.get("l2_asks_json")
-            if raw_bids and raw_asks and raw_bids != "[]" and raw_asks != "[]":
-                try:
-                    b_lvls = json.loads(str(raw_bids))
-                    a_lvls = json.loads(str(raw_asks))
-                    if b_lvls and a_lvls:
-                        latest_books[tick.instrument_key] = BookSnapshot(
-                            instrument_key=tick.instrument_key,
-                            ts_ms=ts_ms,
-                            bid_prices=tuple(float(lv[0]) for lv in b_lvls),
-                            bid_qtys=tuple(int(lv[1]) for lv in b_lvls),
-                            ask_prices=tuple(float(lv[0]) for lv in a_lvls),
-                            ask_qtys=tuple(int(lv[1]) for lv in a_lvls),
-                        )
-                except Exception:
-                    pass
-            for pos, reason in book_mgr.mark_to_market(tick.instrument_key, tick.ltp, ts_ms):
-                tr = book_mgr.close_position(
-                    pos.position_id,
-                    broker.execute_exit(
-                        instrument_key=pos.instrument_key,
-                        side=pos.side,
-                        qty=pos.qty,
-                        ref_price=tick.ltp,
-                        ts_ms=ts_ms,
-                        spec=resolver.get_spec(pos.instrument_key),
-                        book=latest_books.get(pos.instrument_key),
-                    ),
-                    reason,
-                )
-                if tr is not None:
-                    gate.record_realized_pnl(tr.net_pnl, strategy_id=tr.strategy_id)
+            _apply_replay_funding(dt_utc, book_mgr, latest_funding_rates, last_funding_slot_by_key)
+            book = _parse_replay_book(tick.instrument_key, ts_ms, row)
+            if book is not None:
+                latest_books[tick.instrument_key] = book
+            _close_mtm_positions(book_mgr, broker, resolver, gate, latest_books, tick.instrument_key, tick.ltp, ts_ms)
             registry.dispatch_tick(tick)
         else:
+            _apply_replay_funding(dt_utc, book_mgr, latest_funding_rates, last_funding_slot_by_key)
             candle = Candle(
                 instrument_key=str(row["instrument_key"]),
                 timeframe_sec=int(row["timeframe_sec"]),
@@ -145,22 +173,9 @@ def replay_recorded_day(
                 volume=int(row["volume"]),
                 oi=int(row["oi"]),
             )
-            for pos, reason in book_mgr.mark_to_market(candle.instrument_key, candle.close, ts_ms):
-                tr = book_mgr.close_position(
-                    pos.position_id,
-                    broker.execute_exit(
-                        instrument_key=pos.instrument_key,
-                        side=pos.side,
-                        qty=pos.qty,
-                        ref_price=candle.close,
-                        ts_ms=ts_ms,
-                        spec=resolver.get_spec(pos.instrument_key),
-                        book=latest_books.get(pos.instrument_key),
-                    ),
-                    reason,
-                )
-                if tr is not None:
-                    gate.record_realized_pnl(tr.net_pnl, strategy_id=tr.strategy_id)
+            _close_mtm_positions(
+                book_mgr, broker, resolver, gate, latest_books, candle.instrument_key, candle.close, ts_ms
+            )
             for sig in registry.dispatch_candle(candle):
                 spec = resolver.get_spec(sig.instrument_key)
                 dec = gate.evaluate(

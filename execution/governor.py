@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import msgspec
 
+from config import DEFAULT_CAPITAL_POOL, DEFAULT_DAILY_LOSS_LIMIT_PCT
 from core.utils import atomic_write_text
 
 
@@ -24,6 +26,7 @@ class GovernancePolicy(msgspec.Struct, frozen=True):
     drift_delta: float = 0.05
     drift_threshold: float = 3.5
     drift_min_instances: int = 12
+    review_drawdown_inr: float = -DEFAULT_CAPITAL_POOL * DEFAULT_DAILY_LOSS_LIMIT_PCT / 2
 
 
 class CartridgeScorecard(msgspec.Struct, frozen=True):
@@ -41,8 +44,11 @@ class CartridgeScorecard(msgspec.Struct, frozen=True):
     max_dd_inr: float
     avg_slippage_bps: float
     drift_detected: bool
-    verdict: str  # COLLECTING | PROMOTE | HOLD | DEMOTE_SHADOW | QUARANTINE
+    verdict: str
     reason: str
+    current_dd_inr: float = 0.0
+    review_required: bool = False
+    ledger: str = "PAPER"
 
 
 class PageHinkleyDriftDetector:
@@ -96,13 +102,15 @@ def _evaluate_cartridge_rows(
     strategy_id: str,
     rows: list[tuple[float, float, int]],
     policy: GovernancePolicy,
+    *,
+    ledger: str = "PAPER",
 ) -> CartridgeScorecard:
     ordered = sorted(rows, key=lambda r: r[2])
     pnls = [float(r[0]) for r in ordered]
     slips = [float(r[1]) for r in ordered]
     n = len(pnls)
     wins = sum(1 for x in pnls if x > 0.0)
-    losses = n - wins
+    losses = sum(x < 0.0 for x in pnls)
     gross_wins = sum(x for x in pnls if x > 0.0)
     gross_losses = sum(abs(x) for x in pnls if x <= 0.0)
     net_pnl = sum(pnls)
@@ -121,12 +129,14 @@ def _evaluate_cartridge_rows(
             max_dd = dd
 
     win_rate = (wins / n) * 100.0 if n else 0.0
-    pf = round(gross_wins / gross_losses, 2) if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
+    pf = gross_wins / gross_losses if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
     exp = net_pnl / n if n else 0.0
     avg_slip = sum(slips) / n if n else 0.0
     drift = _detect_pnl_drift(pnls, policy)
 
-    if max_dd <= policy.max_drawdown_inr:
+    current_dd = round(run - peak, 4)
+    review = policy.review_drawdown_inr < 0 and current_dd <= policy.review_drawdown_inr
+    if round(max_dd, 4) <= policy.max_drawdown_inr:
         verdict = "QUARANTINE"
         reason = f"Max DD {max_dd:.0f} breached {policy.max_drawdown_inr:.0f}"
     elif n < policy.min_sample_trades:
@@ -140,13 +150,19 @@ def _evaluate_cartridge_rows(
     else:
         verdict, reason = "HOLD", f"PF {pf:.2f}, ex-best Net {ex_best_net:.0f}"
 
+    if ledger == "SHADOW" and verdict == "DEMOTE_SHADOW":
+        verdict = "HOLD_SHADOW"
+    if review and verdict in {"COLLECTING", "HOLD", "PROMOTE"}:
+        verdict = "REVIEW"
+        reason = f"Current drawdown {current_dd:.2f} reached {policy.review_drawdown_inr:.2f}; {n} completed positions"
+
     return CartridgeScorecard(
         strategy_id=strategy_id,
         trades=n,
         wins=wins,
         losses=losses,
         win_rate_pct=round(win_rate, 1),
-        profit_factor=pf,
+        profit_factor=round(pf, 2),
         expectancy_inr=round(exp, 2),
         net_pnl=round(net_pnl, 2),
         ex_best_net_pnl=round(ex_best_net, 2),
@@ -155,6 +171,9 @@ def _evaluate_cartridge_rows(
         drift_detected=drift,
         verdict=verdict,
         reason=reason,
+        current_dd_inr=round(current_dd, 2),
+        review_required=review,
+        ledger=ledger,
     )
 
 
@@ -164,26 +183,47 @@ class DuckDBGovernor:
     def __init__(self, policy: GovernancePolicy | None = None) -> None:
         self.policy = policy or GovernancePolicy()
 
-    def grade_trades(self, db_path: Path) -> list[CartridgeScorecard]:
-        """Grade every strategy in SQLite trades table using DuckDB 2.0 + drift detection."""
-        if not Path(db_path).is_file():
+    def grade_trades(self, db_path: Path, *, ledger: str | None = None) -> list[CartridgeScorecard]:
+        """Count completed positions once, using the final close time and quantity-weighted slippage."""
+        path = Path(db_path).resolve()
+        if not path.is_file():
             return []
-        with sqlite3.connect(str(db_path)) as sq:
-            raw_rows = sq.execute("SELECT strategy_id, net_pnl, slippage_bps, closed_ts_ms FROM trades").fetchall()
+        inferred = "SHADOW" if path.name in {"shadow.db", "shadow_desk.db"} else "PAPER"
+        ledger = ledger or inferred
+        if ledger not in {"PAPER", "SHADOW"} or (
+            ledger != inferred and path.name in {"crypto_desk.db", "paper.db", "shadow.db", "shadow_desk.db"}
+        ):
+            raise ValueError(f"Invalid ledger label for {path.name}")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as sq:
+            cols = {r[1] for r in sq.execute("PRAGMA table_info(trades)")}
+            fields = ["strategy_id", "net_pnl", "slippage_bps", "closed_ts_ms"]
+            for name, default in (("position_id", "''"), ("exit_reason", "''"), ("qty", "1")):
+                fields.append(name if name in cols else default)
+            raw_rows = sq.execute(f"SELECT {', '.join(fields)} FROM trades ORDER BY rowid").fetchall()
         if not raw_rows:
             return []
 
-        con = duckdb.connect(":memory:")
-        try:
-            con.execute(
-                "CREATE TABLE t (strategy_id VARCHAR, net_pnl DOUBLE, slippage_bps DOUBLE, closed_ts_ms BIGINT)"
+        with closing(duckdb.connect(":memory:")) as con:
+            con.execute("""CREATE TABLE t (
+                strategy_id VARCHAR, net DOUBLE, slip DOUBLE, ts BIGINT, pid VARCHAR,
+                reason VARCHAR, qty BIGINT, seq BIGINT)""")
+            con.executemany(
+                "INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [(*row, i) for i, row in enumerate(raw_rows)]
             )
-            con.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", raw_rows)
-            ordered = con.execute(
-                "SELECT strategy_id, net_pnl, slippage_bps, closed_ts_ms FROM t ORDER BY strategy_id, closed_ts_ms ASC"
-            ).fetchall()
-        finally:
-            con.close()
+            ordered = con.execute("""
+                WITH legs AS (
+                    SELECT *, coalesce(pid, '') LIKE '%:partial'
+                        OR upper(coalesce(reason, '')) IN ('PARTIAL_TP','PARTIAL_TP1') AS partial_leg,
+                        CASE WHEN coalesce(trim(pid), '') = '' THEN 'legacy:' || seq
+                             ELSE 'position:' || regexp_replace(trim(pid), ':partial$', '') END AS position_key
+                    FROM t
+                )
+                SELECT strategy_id, round(sum(net), 4), weighted_avg(slip, greatest(qty, 1)),
+                    max(ts) FILTER (WHERE NOT partial_leg) AS closed
+                FROM legs GROUP BY strategy_id, position_key
+                HAVING count(*) FILTER (WHERE NOT partial_leg) > 0
+                ORDER BY strategy_id, closed, min(seq)
+            """).fetchall()
 
         grouped: dict[str, list[tuple[float, float, int]]] = {}
         for sid, net_pnl, slip, ts_ms in ordered:
@@ -191,61 +231,9 @@ class DuckDBGovernor:
                 continue
             grouped.setdefault(str(sid), []).append((float(net_pnl or 0.0), float(slip or 0.0), int(ts_ms or 0)))
 
-        return [_evaluate_cartridge_rows(sid, rows, self.policy) for sid, rows in sorted(grouped.items())]
-
-    @staticmethod
-    def _is_valid_parquet(path: Path) -> bool:
-        try:
-            if path.stat().st_size < 12:
-                return False
-            with path.open("rb") as fh:
-                if fh.read(4) != b"PAR1":
-                    return False
-                fh.seek(-4, 2)
-                return fh.read(4) == b"PAR1"
-        except OSError:
-            return False
-
-    def summarize_parquet_archive(self, parquet_dir: Path) -> dict[str, Any]:
-        """Query zstd Parquet tick/bar archives directly via DuckDB 2.0 without RAM loading."""
-        root = Path(parquet_dir)
-        all_tick_files = sorted(root.rglob("ticks.parquet"))
-        all_bar_files = sorted(root.rglob("bars.parquet"))
-        tick_files = [p for p in all_tick_files if self._is_valid_parquet(p)]
-        bar_files = [p for p in all_bar_files if self._is_valid_parquet(p)]
-        corrupt_files = (len(all_tick_files) - len(tick_files)) + (len(all_bar_files) - len(bar_files))
-        con = duckdb.connect(":memory:")
-        try:
-            ticks_count = 0
-            tick_instruments = 0
-            bars_count = 0
-            if tick_files:
-                paths = [str(p) for p in tick_files]
-                row = con.execute(
-                    "SELECT COUNT(*), COUNT(DISTINCT instrument_key) FROM read_parquet(?)",
-                    [paths],
-                ).fetchone()
-                if row:
-                    ticks_count, tick_instruments = int(row[0]), int(row[1])
-            if bar_files:
-                paths = [str(p) for p in bar_files]
-                row = con.execute(
-                    "SELECT COUNT(*) FROM read_parquet(?)",
-                    [paths],
-                ).fetchone()
-                if row:
-                    bars_count = int(row[0])
-        finally:
-            con.close()
-
-        return {
-            "tick_files": len(tick_files),
-            "bar_files": len(bar_files),
-            "corrupt_files": corrupt_files,
-            "ticks_count": ticks_count,
-            "tick_instruments": tick_instruments,
-            "bars_count": bars_count,
-        }
+        return [
+            _evaluate_cartridge_rows(sid, rows, self.policy, ledger=ledger) for sid, rows in sorted(grouped.items())
+        ]
 
     def apply_lifecycle_decisions(
         self,
@@ -261,7 +249,7 @@ class DuckDBGovernor:
         actions: list[dict[str, Any]] = []
         root = Path(plugins_dir).resolve()
         for card in scorecards:
-            if card.verdict not in {"DEMOTE_SHADOW", "QUARANTINE"}:
+            if card.ledger != "PAPER" or card.verdict not in {"DEMOTE_SHADOW", "QUARANTINE"}:
                 continue
             sid = str(card.strategy_id or "").strip()
             if not sid or "/" in sid or "\\" in sid or ".." in sid or "\x00" in sid:

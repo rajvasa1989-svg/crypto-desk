@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import time
 import urllib.parse
@@ -22,6 +23,8 @@ from config import DEFAULT_CAPITAL_POOL, DEFAULT_USD_INR_RATE, DELTA_REST_BASE_U
 from core.clock import now_ms
 from core.store import DeskStore
 from core.utils import to_finite_float as _finite_float
+
+logger = logging.getLogger(__name__)
 
 MAX_MIRROR_RESPONSE_BYTES: int = 8 * 1024 * 1024  # 8 MiB response ceiling
 _VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
@@ -101,8 +104,8 @@ class DeltaLiveMirror:
                 self.last_sync_ts_ms = int(rows[0].get("ts_ms") or 0)
             if 50.0 <= fx <= 150.0:
                 self.usd_inr_rate = round(fx, 4)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Wallet sync hydration skipped: %s", exc)
 
     @property
     def configured(self) -> bool:
@@ -140,7 +143,7 @@ class DeltaLiveMirror:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme != "https" or not parsed.netloc:
             raise ValueError(f"Refusing signed Delta request to non-HTTPS URL: {url!r}")
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310  # HTTPS scheme enforced above
             url,
             data=payload.encode("utf-8") if payload else None,
             method=method.upper(),
@@ -152,7 +155,7 @@ class DeltaLiveMirror:
                 "User-Agent": "CryptoDeskV2/1.0",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310  # HTTPS scheme enforced above
             raw = resp.read(MAX_MIRROR_RESPONSE_BYTES + 1)
         if len(raw) > MAX_MIRROR_RESPONSE_BYTES:
             raise ValueError("Delta REST response exceeded maximum size")
@@ -160,6 +163,39 @@ class DeltaLiveMirror:
         if not isinstance(data, dict):
             raise ValueError("Expected JSON object from Delta REST API")
         return data
+
+    def _parse_usd_wallet_row(self, row: dict[str, Any], avail: float, bal: float) -> tuple[float, float]:
+        avail_inr_raw = row.get("available_balance_inr")
+        bal_inr_raw = row.get("balance_inr")
+        avail_inr = _finite_float(avail_inr_raw, math.nan) if avail_inr_raw is not None else math.nan
+        bal_inr = _finite_float(bal_inr_raw, math.nan) if bal_inr_raw is not None else math.nan
+        for usd_val, inr_val in ((avail, avail_inr), (bal, bal_inr)):
+            if usd_val > 0.0 and math.isfinite(inr_val):
+                implied = inr_val / usd_val
+                if math.isfinite(implied) and 50.0 <= implied <= 150.0:
+                    self.usd_inr_rate = round(implied, 4)
+                break
+        avail_out = avail_inr if math.isfinite(avail_inr) else (avail * self.usd_inr_rate)
+        equity_out = bal_inr if math.isfinite(bal_inr) else (bal * self.usd_inr_rate)
+        return avail_out, equity_out
+
+    def _persist_wallet_sync_event(self) -> None:
+        try:
+            self.store.execute(
+                "INSERT INTO events (topic, payload_json, ts_ms) VALUES (?, ?, ?)",
+                (
+                    "wallet_sync",
+                    json.dumps(
+                        {
+                            "wallet_balance_inr": self.last_wallet_inr,
+                            "usd_inr_rate": self.usd_inr_rate,
+                        }
+                    ),
+                    self.last_sync_ts_ms,
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Failed to persist wallet_sync event: %s", exc)
 
     def sync_wallet_balance(self) -> float:
         if not self.configured:
@@ -184,48 +220,16 @@ class DeltaLiveMirror:
                     avail_total += avail
                     equity_total += bal
                 elif sym in {"USD", "USDT"}:
-                    avail_inr_raw = row.get("available_balance_inr")
-                    bal_inr_raw = row.get("balance_inr")
-                    avail_inr = _finite_float(avail_inr_raw, math.nan) if avail_inr_raw is not None else math.nan
-                    bal_inr = _finite_float(bal_inr_raw, math.nan) if bal_inr_raw is not None else math.nan
-                    if avail > 0.0 and math.isfinite(avail_inr):
-                        implied = avail_inr / avail
-                        if math.isfinite(implied) and 50.0 <= implied <= 150.0:
-                            self.usd_inr_rate = round(implied, 4)
-                    elif bal > 0.0 and math.isfinite(bal_inr):
-                        implied = bal_inr / bal
-                        if math.isfinite(implied) and 50.0 <= implied <= 150.0:
-                            self.usd_inr_rate = round(implied, 4)
-                    if math.isfinite(avail_inr):
-                        avail_total += avail_inr
-                    else:
-                        avail_total += avail * self.usd_inr_rate
-                    if math.isfinite(bal_inr):
-                        equity_total += bal_inr
-                    else:
-                        equity_total += bal * self.usd_inr_rate
+                    a_inr, e_inr = self._parse_usd_wallet_row(row, avail, bal)
+                    avail_total += a_inr
+                    equity_total += e_inr
             total = avail_total if avail_total > 0.0 else equity_total
             if not math.isfinite(total) or total < 0.0:
                 raise ValueError(f"Non-finite or negative wallet balance computed: {total!r}")
             self.last_wallet_inr = round(total, 2)
             self.last_sync_ts_ms = now_ms()
             self.last_error = ""
-            try:
-                self.store.execute(
-                    "INSERT INTO events (topic, payload_json, ts_ms) VALUES (?, ?, ?)",
-                    (
-                        "wallet_sync",
-                        json.dumps(
-                            {
-                                "wallet_balance_inr": self.last_wallet_inr,
-                                "usd_inr_rate": self.usd_inr_rate,
-                            }
-                        ),
-                        self.last_sync_ts_ms,
-                    ),
-                )
-            except Exception:
-                pass
+            self._persist_wallet_sync_event()
         except Exception as exc:
             self.last_error = str(exc)
         return self.last_wallet_inr

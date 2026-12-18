@@ -18,7 +18,6 @@ class ContractSpec(msgspec.Struct, frozen=True):
     lot_size: int = 1
     contract_value: float = 1.0  # underlying units per 1 contract (e.g., 0.001 BTC)
     tick_size: float = 0.01
-    freeze_qty: int = 0
     maker_fee_rate: float = 0.0002
     taker_fee_rate: float = 0.0005
     premium_commission_rate: float = 0.035
@@ -51,7 +50,7 @@ class Tick(msgspec.Struct, frozen=True):
     instrument_key: str
     ts_ms: int
     ltp: float
-    ltq: int = 0
+    ltq: int = 0  # skylos: ignore[SKY-U003] - positional field 4 passed by Tick(...) callers
     volume: int = 0
     oi: int = 0
     bid: float = 0.0
@@ -176,11 +175,3 @@ class Trade(msgspec.Struct, frozen=True):
     exit_order_id: str = ""
     entry_context_json: str = ""
     exit_context_json: str = ""
-
-
-class Health(msgspec.Struct, frozen=True):
-    status: str
-    ts_ms: int
-    feed_connected: bool = False
-    open_positions: int = 0
-    details: dict[str, str] = msgspec.field(default_factory=dict)

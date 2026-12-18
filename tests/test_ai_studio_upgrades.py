@@ -415,16 +415,9 @@ def test_position_book_regime_profit_floor_is_monotonic(tmp_path: Path) -> None:
         status="FILLED",
         charges=5.0,
     )
-    from core.models import ContractSpec
+    from tests._factories import make_perp_spec
 
-    _spec = ContractSpec(
-        instrument_key="DELTA_INDIA:BTCUSD",
-        exchange="DELTA_INDIA",
-        underlying="BTC",
-        trading_symbol="BTCUSD",
-        instrument_type="FUTURES",
-        contract_value=0.001,
-    )
+    _spec = make_perp_spec("BTC", instrument_key="DELTA_INDIA:BTCUSD", contract_value=0.001)
     pos = pb.open_position(sig, order, spec=_spec)
     pb.mark_to_market("DELTA_INDIA:BTCUSD", 104.0, 1_700_000_010_000)
     new_stop = apply_regime_profit_floor(

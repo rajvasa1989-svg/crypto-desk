@@ -17,18 +17,6 @@ VDA_UNDERLYINGS: frozenset[str] = frozenset({"BTC", "ETH", "SOL", "XRP", "DOGE",
 
 
 @dataclass(frozen=True, slots=True)
-class FeeSchedule:
-    """Compatibility fee schedule for replay & crucible cost-sensitivity stress tests."""
-
-    brokerage_per_order: float = 0.0
-    stt_sell_rate: float = 0.0
-    exchange_txn_rate: float = 0.0005
-    stamp_duty_buy_rate: float = 0.0
-    sebi_turnover_rate: float = 0.0
-    gst_rate: float = GST_RATE
-
-
-@dataclass(frozen=True, slots=True)
 class FeeBreakdown:
     base_fee_inr: float
     gst_inr: float
@@ -55,6 +43,45 @@ def _effective_fallback_slippage_bps(
     return float(base_bps)
 
 
+def futures_stop_cost_fraction(spec: ContractSpec, side: str, sl: float, fallback_bps: float) -> float:
+    """Estimated loss per unit of entry notional, excluding funding and gaps beyond the reserve."""
+    slip = _effective_fallback_slippage_bps(
+        fallback_bps, instrument_type="FUTURES", underlying=spec.underlying
+    ) / 10_000
+    short = side.upper() != "BUY"
+    stop = 1 + sl if short else 1 - sl
+    exit_ratio = stop * (1 + slip if short else 1 - slip)
+    fees = (1 + exit_ratio) * max(0.0, spec.taker_fee_rate) * (1 + GST_RATE)
+    return sl + stop * slip + fees
+
+
+def _sweep_book_levels(
+    prices: tuple[float, ...], qtys: tuple[int, ...], qty: int, is_buy: bool
+) -> float | None:
+    if not prices or not qtys:
+        return None
+    rem = qty
+    cost = 0.0
+    filled = 0
+    for p, q in zip(prices, qtys, strict=False):
+        take = min(rem, max(0, q))
+        if take <= 0:
+            continue
+        cost += take * p
+        filled += take
+        rem -= take
+        if rem <= 0:
+            break
+    if rem > 0:
+        # FIX-32: Depth-scaled residual market impact instead of flat 2 bps
+        overshoot = rem / max(1, filled)
+        tail_bps = min(250.0, 5.0 + 15.0 * overshoot)
+        tail_mult = 1.0 + (tail_bps / 10_000.0) if is_buy else 1.0 - (tail_bps / 10_000.0)
+        cost += rem * (prices[-1] * tail_mult)
+        filled += rem
+    return (cost / filled) if filled > 0 else None
+
+
 def sweep_orderbook(
     *,
     side: str,
@@ -79,43 +106,19 @@ def sweep_orderbook(
     if book_fresh and book is not None:
         prices = book.ask_prices if is_buy else book.bid_prices
         qtys = book.ask_qtys if is_buy else book.bid_qtys
-        if prices and qtys:
-            rem = qty
-            cost = 0.0
-            filled = 0
-            for p, q in zip(prices, qtys, strict=False):
-                take = min(rem, max(0, q))
-                if take <= 0:
-                    continue
-                cost += take * p
-                filled += take
-                rem -= take
-                if rem <= 0:
-                    break
-            if rem > 0 and prices:
-                # FIX-32: Depth-scaled residual market impact instead of flat 2 bps
-                overshoot = rem / max(1, filled)
-                tail_bps = min(250.0, 5.0 + 15.0 * overshoot)
-                tail_mult = 1.0 + (tail_bps / 10_000.0) if is_buy else 1.0 - (tail_bps / 10_000.0)
-                tail_p = prices[-1] * tail_mult
-                cost += rem * tail_p
-                filled += rem
-            if filled > 0:
-                fill_px = cost / filled
-                if price_band_pct is not None and price_band_pct > 0.0:
-                    band = float(price_band_pct) / 100.0
-                    fill_px = max(ref_price * (1.0 - band), min(ref_price * (1.0 + band), fill_px))
-                slip = ((fill_px - ref_price) / ref_price) * 10_000.0
-                if not is_buy:
-                    slip = -slip
-                return fill_px, round(slip, 3)
+        fill_px = _sweep_book_levels(prices, qtys, qty, is_buy)
+        if fill_px is not None:
+            if price_band_pct is not None and price_band_pct > 0.0:
+                band = float(price_band_pct) / 100.0
+                fill_px = max(ref_price * (1.0 - band), min(ref_price * (1.0 + band), fill_px))
+            slip = ((fill_px - ref_price) / ref_price) * 10_000.0
+            return fill_px, round(slip if is_buy else -slip, 3)
 
     eff_fb = _effective_fallback_slippage_bps(
         fallback_slippage_bps, instrument_type=instrument_type, underlying=underlying
     )
     mult = 1.0 + (eff_fb / 10_000.0) if is_buy else 1.0 - (eff_fb / 10_000.0)
-    fill_px = ref_price * mult
-    return fill_px, float(eff_fb)
+    return ref_price * mult, float(eff_fb)
 
 
 def calculate_delta_charges(

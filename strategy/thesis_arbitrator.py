@@ -94,6 +94,45 @@ def _pos_attr(pos: Any, name: str, default: Any = "") -> Any:
     return getattr(pos, name, default)
 
 
+def _check_single_position_conflict(
+    candidate: ArbitrationCandidate,
+    pos: Any,
+    *,
+    und: str,
+    cand_family: str,
+    cand_side: str,
+    cand_inst: str,
+    archetype_by_strategy: dict[str, str],
+    defer_futures_flip: bool,
+) -> str | None:
+    pos_und = str(_pos_attr(pos, "underlying", "")).upper()
+    if pos_und != und:
+        return None
+    pos_sid = str(_pos_attr(pos, "strategy_id", ""))
+    pos_side = str(_pos_attr(pos, "side", "")).upper()
+    pos_inst = str(_pos_attr(pos, "instrument_type", "FUTURES")).upper()
+
+    if pos_sid == candidate.strategy_id:
+        return f"ARB_ALREADY_OPEN:{und}:{pos_sid}"
+    if pos_side and pos_side != cand_side:
+        if defer_futures_flip and cand_inst == pos_inst == "FUTURES":
+            return None  # Daemon checks conviction and risk before replacing exposure.
+        return f"ARB_OPPOSING_DIRECTION:{und}:{cand_side}_VS_{pos_side}:{pos_sid}"
+
+    open_arch = archetype_by_strategy.get(pos_sid, pos_sid)
+    open_family = (
+        "SHORT_VOL"
+        if (pos_inst == "OPTIONS" and pos_side == "SELL" and "condor" in open_arch.lower())
+        else classify_archetype_family(open_arch)
+    )
+    if are_families_conflicting(cand_family, open_family):
+        code = "ARB_VOLATILITY_CONFLICT" if "SHORT_VOL" in (cand_family, open_family) else "ARB_REGIME_CONFLICT"
+        return f"{code}:{und}:{cand_family}_VS_{open_family}:{pos_sid}"
+    if cand_inst == "FUTURES" and pos_inst == "FUTURES":
+        return f"ARB_DUPLICATE_FUTURES_THESIS:{und}:{pos_sid}"
+    return None
+
+
 def check_open_thesis_conflict(
     candidate: ArbitrationCandidate,
     open_positions: list[Any],
@@ -110,33 +149,18 @@ def check_open_thesis_conflict(
     cand_inst = candidate.instrument_type.upper()
 
     for pos in open_positions:
-        pos_und = str(_pos_attr(pos, "underlying", "")).upper()
-        if pos_und != und:
-            continue
-        pos_sid = str(_pos_attr(pos, "strategy_id", ""))
-        pos_side = str(_pos_attr(pos, "side", "")).upper()
-        pos_inst = str(_pos_attr(pos, "instrument_type", "FUTURES")).upper()
-
-        if pos_sid == candidate.strategy_id:
-            return f"ARB_ALREADY_OPEN:{und}:{pos_sid}"
-
-        if pos_side and pos_side != cand_side:
-            if defer_futures_flip and cand_inst == pos_inst == "FUTURES":
-                continue  # Daemon checks conviction and risk before replacing exposure.
-            return f"ARB_OPPOSING_DIRECTION:{und}:{cand_side}_VS_{pos_side}:{pos_sid}"
-
-        open_arch = archetype_by_strategy.get(pos_sid, pos_sid)
-        if pos_inst == "OPTIONS" and pos_side == "SELL" and "condor" in open_arch.lower():
-            open_family = "SHORT_VOL"
-        else:
-            open_family = classify_archetype_family(open_arch)
-
-        if are_families_conflicting(cand_family, open_family):
-            code = "ARB_VOLATILITY_CONFLICT" if "SHORT_VOL" in (cand_family, open_family) else "ARB_REGIME_CONFLICT"
-            return f"{code}:{und}:{cand_family}_VS_{open_family}:{pos_sid}"
-
-        if cand_inst == "FUTURES" and pos_inst == "FUTURES":
-            return f"ARB_DUPLICATE_FUTURES_THESIS:{und}:{pos_sid}"
+        conflict = _check_single_position_conflict(
+            candidate,
+            pos,
+            und=und,
+            cand_family=cand_family,
+            cand_side=cand_side,
+            cand_inst=cand_inst,
+            archetype_by_strategy=archetype_by_strategy,
+            defer_futures_flip=defer_futures_flip,
+        )
+        if conflict:
+            return conflict
 
     last_exit = recent_exits_by_underlying.get(und)
     if last_exit is not None and (now_ms - last_exit.closed_ts_ms) < anti_whipsaw_ms:
@@ -158,6 +182,21 @@ def compute_arbitration_score(candidate: ArbitrationCandidate) -> float:
     exp = float(candidate.historical_expectancy_inr or 0.0)
     exp_bonus = max(-0.15, min(0.15, exp / 1500.0))
     return conf + type_bonus + tf_bonus + exp_bonus
+
+
+def _find_selected_blocker(
+    cand: ArbitrationCandidate, selected_on_und: list[ArbitrationCandidate]
+) -> ArbitrationCandidate | None:
+    cand_family = classify_archetype_family(cand.archetype or cand.strategy_id)
+    for winner in selected_on_und:
+        win_family = classify_archetype_family(winner.archetype or winner.strategy_id)
+        if (
+            winner.side.upper() != cand.side.upper()
+            or are_families_conflicting(cand_family, win_family)
+            or winner.instrument_type.upper() == cand.instrument_type.upper()
+        ):
+            return winner
+    return None
 
 
 def arbitrate_bar_candidates(
@@ -192,25 +231,10 @@ def arbitrate_bar_candidates(
             else:
                 viable.append(cand)
 
-        if not viable:
-            continue
-
         viable.sort(key=lambda c: (-round(compute_arbitration_score(c), 9), c.strategy_id))
         selected_on_und: list[ArbitrationCandidate] = []
         for cand in viable:
-            cand_family = classify_archetype_family(cand.archetype or cand.strategy_id)
-            blocker: ArbitrationCandidate | None = None
-            for winner in selected_on_und:
-                win_family = classify_archetype_family(winner.archetype or winner.strategy_id)
-                if winner.side.upper() != cand.side.upper():
-                    blocker = winner
-                    break
-                if are_families_conflicting(cand_family, win_family):
-                    blocker = winner
-                    break
-                if winner.instrument_type.upper() == cand.instrument_type.upper():
-                    blocker = winner
-                    break
+            blocker = _find_selected_blocker(cand, selected_on_und)
             if blocker is not None:
                 result.rejected.append(
                     ArbitrationRejection(

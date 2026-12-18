@@ -38,6 +38,83 @@ def _fills(store, cutoff):
     )
 
 
+def _collect_regime_and_giveback(
+    fills: list[dict[str, Any]], cutoff: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    outcomes = position_outcomes(fills)
+    groups: dict[tuple[str, str], list[float]] = defaultdict(list)
+    giveback: dict[str, list[float]] = defaultdict(list)
+    for r in fills:
+        if r["trade_id"] not in outcomes:
+            continue
+        trend = _context(r).get("reg_1h_trend") or "UNKNOWN"
+        groups[(r["strategy_id"], trend)].append(outcomes[r["trade_id"]])
+        if r["closed_ts_ms"] >= cutoff and r["entry_price"] > 0 and r["mfe_pct"] > 0:
+            move = (r["exit_price"] / r["entry_price"] - 1) * (100 if r["side"] == "BUY" else -100)
+            giveback[r["exit_reason"]].append(max(0, r["mfe_pct"] - move))
+    regimes = [
+        dict(
+            strategy=sid,
+            trend=t,
+            n=len(v),
+            net=round(sum(v), 2),
+            factor=allocation_factor(v) if t in ("BULL", "BEAR", "CHOP") else 1.0,
+        )
+        for (sid, t), v in groups.items()
+    ]
+    giveback_rows = [dict(reason=k, n=len(v), points=round(sum(v) / len(v), 3)) for k, v in giveback.items()]
+    return regimes, giveback_rows
+
+
+def _collect_gate_stats(paper: DeskStore, cutoff: int) -> tuple[dict[str, int], dict[str, int], int]:
+    gates: Counter[str] = Counter()
+    option_blocks: Counter[str] = Counter()
+    option_pass = 0
+    for row in paper.query(
+        "SELECT topic,payload_json FROM events WHERE ts_ms>=? AND topic IN ('gate_block','gate_pass')", (cutoff,)
+    ):
+        try:
+            data = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("book") == "SHADOW":
+            continue
+        reason = str(data.get("reason") or "UNKNOWN").split(":")[0]
+        option = data.get("instrument_type") == "OPTIONS"
+        if row["topic"] == "gate_block":
+            gates[reason] += 1
+            if option:
+                option_blocks[reason] += 1
+        elif option:
+            option_pass += 1
+    return dict(gates.most_common()), dict(option_blocks.most_common()), option_pass
+
+
+def _collect_rejected_sims(rejected: DeskStore, cutoff: int) -> list[dict[str, Any]]:
+    sims = _fills(rejected, cutoff)
+    nets = position_outcomes(sims)
+    by_gate: dict[str, list[tuple[float, Any, dict[str, Any]]]] = defaultdict(list)
+    for r in sims:
+        if r["trade_id"] not in nets or r["closed_ts_ms"] < cutoff:
+            continue
+        ctx = _context(r)
+        reason = ctx["reason"].split(":")[0]
+        by_gate[reason].append((nets[r["trade_id"]], ctx["margin_inr"], r))
+    return [
+        dict(
+            reason=reason,
+            n=len(rows),
+            wins=sum(net > 0 for net, _, _ in rows),
+            net=round(sum(net for net, _, _ in rows), 2),
+            mean_margin=round(sum(m for _, m, _ in rows) / len(rows), 2),
+            mfe=round(sum(r["mfe_pct"] for _, _, r in rows) / len(rows), 3),
+            mae=round(sum(r["mae_pct"] for _, _, r in rows) / len(rows), 3),
+            exits=dict(Counter(r["exit_reason"] for _, _, r in rows)),
+        )
+        for reason, rows in by_gate.items()
+    ]
+
+
 def research_report(
     paper: DeskStore, shadow: DeskStore, rejected: DeskStore, now: int, manifests: list[dict[str, Any]], capital: float
 ) -> dict[str, Any]:
@@ -58,71 +135,9 @@ def research_report(
         for r in report["strategies"]
         if r["verdict"] != "COLLECTING"
     ]
-    outcomes = position_outcomes(fills)
-    groups = defaultdict(list)
-    giveback = defaultdict(list)
-    for r in fills:
-        if r["trade_id"] not in outcomes:
-            continue
-        ctx = _context(r)
-        trend = ctx.get("reg_1h_trend") or "UNKNOWN"
-        groups[(r["strategy_id"], trend)].append(outcomes[r["trade_id"]])
-        if r["closed_ts_ms"] >= cutoff and r["entry_price"] > 0 and r["mfe_pct"] > 0:
-            move = (r["exit_price"] / r["entry_price"] - 1) * (100 if r["side"] == "BUY" else -100)
-            giveback[r["exit_reason"]].append(max(0, r["mfe_pct"] - move))
-    regimes = [
-        dict(
-            strategy=sid,
-            trend=t,
-            n=len(v),
-            net=round(sum(v), 2),
-            factor=allocation_factor(v) if t in ("BULL", "BEAR", "CHOP") else 1.0,
-        )
-        for (sid, t), v in groups.items()
-    ]
-    gates = Counter()
-    option_blocks = Counter()
-    option_pass = 0
-    for row in paper.query(
-        "SELECT topic,payload_json FROM events WHERE ts_ms>=? AND topic IN ('gate_block','gate_pass')", (cutoff,)
-    ):
-        try:
-            data = json.loads(row["payload_json"])
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(data, dict) or data.get("book") == "SHADOW":
-            continue
-        reason = str(data.get("reason") or "UNKNOWN").split(":")[0]
-        option = data.get("instrument_type") == "OPTIONS"
-        if row["topic"] == "gate_block":
-            gates[reason] += 1
-            if option:
-                option_blocks[reason] += 1
-        elif option:
-            option_pass += 1
-    sims = _fills(rejected, cutoff)
-    nets = position_outcomes(sims)
-    by_gate = defaultdict(list)
-    for r in sims:
-        if r["trade_id"] not in nets or r["closed_ts_ms"] < cutoff:
-            continue
-        ctx = _context(r)
-        reason = ctx["reason"].split(":")[0]
-        by_gate[reason].append((nets[r["trade_id"]], ctx["margin_inr"], r))
-    results = []
-    for reason, rows in by_gate.items():
-        results.append(
-            dict(
-                reason=reason,
-                n=len(rows),
-                wins=sum(net > 0 for net, _, _ in rows),
-                net=round(sum(net for net, _, _ in rows), 2),
-                mean_margin=round(sum(m for _, m, _ in rows) / len(rows), 2),
-                mfe=round(sum(r["mfe_pct"] for _, _, r in rows) / len(rows), 3),
-                mae=round(sum(r["mae_pct"] for _, _, r in rows) / len(rows), 3),
-                exits=dict(Counter(r["exit_reason"] for _, _, r in rows)),
-            )
-        )
+    regimes, giveback_rows = _collect_regime_and_giveback(fills, cutoff)
+    blocked, option_blocks, option_pass = _collect_gate_stats(paper, cutoff)
+    results = _collect_rejected_sims(rejected, cutoff)
     return dict(
         as_of_ms=now,
         follow_through=paper.query(
@@ -138,12 +153,12 @@ def research_report(
         )[0]["n"],
         open_rejected=rejected.query("SELECT count(*) AS n FROM positions")[0]["n"],
         simulated=results,
-        blocked=dict(gates.most_common()),
+        blocked=blocked,
         option_pass=option_pass,
-        option_blocks=dict(option_blocks.most_common()),
+        option_blocks=option_blocks,
         regimes=regimes,
         reviews=reviews,
-        giveback=[dict(reason=k, n=len(v), points=round(sum(v) / len(v), 3)) for k, v in giveback.items()],
+        giveback=giveback_rows,
     )
 
 

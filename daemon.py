@@ -54,7 +54,7 @@ from execution.iron_condor import (
     step_iron_condors,
 )
 from execution.paper_brain import PaperBrain
-from execution.paper_broker import PaperBroker, calculate_delta_charges
+from execution.paper_broker import PaperBroker, calculate_delta_charges, futures_stop_cost_fraction
 from execution.position_book import PositionBook
 from execution.rejected import RejectedBook
 from execution.risk_gate import RiskGate
@@ -66,6 +66,7 @@ from feed.market_flow import MarketFlow, resolve_decision_price
 from feed.market_recorder import MarketDataRecorder
 from ml_meta_filter import MetaScore, MLMetaFilter
 from strategy.base import OptionStrategy, StrategyRegistry
+from strategy.checkmate_ml_shadow import CheckmateMLShadow
 from strategy.loader import DynamicPluginManager
 from strategy.plugins._helpers import atr_value, ema_series
 from strategy.staged_trade_manager import (
@@ -188,7 +189,9 @@ class CryptoDeskDaemon:
         self._last_flip_ts_by_underlying: dict[str, int] = {}
         self._last_candle_ts: dict[tuple[str, int], int] = {}
         self._last_entry_candle_ts: dict[tuple[str, str], int] = {}
-        self._last_entry_key_ts: dict[tuple[str, str, str], int] = {}
+        self._last_entry_key_ts: dict[tuple[str, str, str, str], int] = {}
+        self._gate_counts: dict[tuple[str, str], tuple[int, int]] = {}
+        self._trial_results: dict[str, dict[str, Any]] = {}
         self._last_gate_by_strategy: dict[str, dict[str, Any]] = {}
         self._candles_1h: dict[str, deque[Candle]] = {}
         self._regime_1h: dict[str, dict[str, Any]] = {}
@@ -208,6 +211,10 @@ class CryptoDeskDaemon:
                 self.ml_meta_filter.load_state()
             except Exception as exc:
                 logger.warning("ML meta-filter state load skipped (%s)", exc)
+        self.checkmate_ml_shadow = CheckmateMLShadow(
+            shadow_store=self.shadow_store, background=True,
+            jsonl_path=self.data_dir / "checkmate_ml_v6_shadow.jsonl",
+        )
         self._hydrate_funding_slots()
         self.paper_brain = PaperBrain(
             self.store,
@@ -402,37 +409,7 @@ class CryptoDeskDaemon:
             finally:
                 self._engine_lock_handle = None
 
-    def _compute_sizing_limits(
-        self,
-        contract_value: float,
-        price: float | None,
-        *,
-        sl_pct: float | None = None,
-        instrument_type: str = "FUTURES",
-        target_notional_inr: float | None = None,
-        max_qty: int | None = None,
-        spec: ContractSpec | None = None,
-        book: BookSnapshot | None = None,
-        position_book: PositionBook | None = None,
-        capital_pool: float | None = None,
-        side: str = "BUY",
-        trial: bool = False,
-    ) -> tuple[int, int]:
-        """Compute (base_qty, cap_lots) using risk-parity sizing isolated to the target ledger."""
-        if price is None or price <= 0.0 or contract_value <= 0.0:
-            return 1, 1
-        fx = self.risk_gate.usd_inr_rate
-        lot_inr = price * contract_value * fx
-        if lot_inr <= 0.0:
-            return 1, 1
-
-        active_book = position_book or self.position_book
-        cap = (
-            max(1_000.0, float(capital_pool))
-            if capital_pool is not None
-            else self.risk_gate.rolling_capital
-        )
-        usable_cap = cap * self.settings.max_capital_util_pct
+    def _compute_used_margin_inr(self, active_book: PositionBook) -> float:
         used_margin = 0.0
         for p in active_book.all_positions():
             p_spec = (
@@ -458,53 +435,72 @@ class CryptoDeskDaemon:
                 sl_pct=float(p.exit_plan.sl_pct) if p.exit_plan is not None else 0.0,
                 side=p.side,
             )
-        free_margin = max(0.0, usable_cap - used_margin)
-        itype = instrument_type.upper()
-        cap_lots = max_qty if max_qty is not None else (2_000 if itype == "OPTIONS" else 10_000)
+        return used_margin
 
-        if target_notional_inr is None:
-            if itype == "OPTIONS":
-                risk_inr = cap * self.settings.options_risk_pct
-                sl = max(float(sl_pct or 0.25), 0.08)
-                desired_notional = risk_inr / sl
-                affordable = free_margin / (2.5 if side.upper() == "SELL" else 1.0)
-                if min(desired_notional, affordable) < lot_inr:
-                    return 0, 0
-                cap_lots = min(cap_lots, int(affordable / lot_inr))
-                target_notional_inr = min(desired_notional, affordable)
-            else:
-                risk_inr = cap * self.settings.futures_risk_pct
-                sl = max(float(sl_pct or 0.015), 0.005)
-                desired_notional = risk_inr / sl
-                eff_margin_pct = compute_isolated_margin_pct(
-                    instrument_type=itype,
-                    sl_pct=sl,
-                    initial_margin_pct=spec.initial_margin_pct if spec is not None else 0.0,
-                    maintenance_margin_pct=spec.maintenance_margin_pct if spec is not None else 0.0,
-                    min_margin_pct=self.risk_gate.default_leverage_margin_pct,
-                )
-                pool_notional_cap = free_margin / eff_margin_pct
-                max_single_notional = cap * max(0.25, float(self.settings.max_futures_notional_mult))
-                if trial and active_book is self.position_book:
-                    positions = active_book.all_positions()
-                    used_risk = sum(self.risk_gate.position_risk_at_stop_inr(p) for p in positions)
-                    remaining = max(0.0, self.risk_gate.open_risk_cap_inr - used_risk)
-                    # Expand only with two full risk slots free, taper as the desk fills.
-                    headroom = min(1.0, max(0.0, remaining / max(risk_inr, 1.0) - 1.0))
-                    ceiling = max_single_notional * (1.0 + headroom / 3.0)
-                    max_single_notional = min(ceiling, remaining / sl, desired_notional)
-                    if min(max_single_notional, pool_notional_cap) < lot_inr:
-                        return 0, 0
-                capped_notional = min(desired_notional, max_single_notional)
-                target_notional_inr = (
-                    min(capped_notional, pool_notional_cap) if free_margin > 0.0 else capped_notional
-                )
-                if target_notional_inr < lot_inr:
-                    return 0, 0
-                cap_lots = min(cap_lots, int(min(max_single_notional, pool_notional_cap) / lot_inr))
+    def _compute_default_target_notional(
+        self,
+        *,
+        itype: str,
+        cap: float,
+        free_margin: float,
+        lot_inr: float,
+        sl_pct: float | None,
+        spec: ContractSpec | None,
+        active_book: PositionBook,
+        side: str,
+        trial: bool,
+        cap_lots: int,
+    ) -> tuple[float, int] | None:
+        if itype == "OPTIONS":
+            opt_risk_pct = (
+                self.settings.options_risk_pct
+                if self.settings.options_risk_pct > 0.0
+                else self.settings.futures_risk_pct
+            )
+            risk_inr = cap * opt_risk_pct
+            sl = max(float(sl_pct or 0.25), 0.08)
+            desired_notional = risk_inr / sl
+            affordable = free_margin / (2.5 if side.upper() == "SELL" else 1.0)
+            if min(desired_notional, affordable) < lot_inr:
+                return None
+            return min(desired_notional, affordable), min(cap_lots, int(affordable / lot_inr))
 
-        if target_notional_inr < lot_inr or cap_lots < 1:
-            return 0, 0
+        risk_inr = cap * self.settings.futures_risk_pct
+        sl = max(float(sl_pct or 0.015), 0.005)
+        # Executable futures signals have a verified contract. Keep price risk separate for R-based exits.
+        loss_fraction = sl
+        if spec is not None:
+            loss_fraction = futures_stop_cost_fraction(spec, side, sl, self.broker.fallback_slippage_bps)
+            # All downstream multipliers must respect the same per-trade budget.
+            cap_lots = min(cap_lots, int(risk_inr / (lot_inr * loss_fraction)))
+        desired_notional = risk_inr / loss_fraction
+        eff_margin_pct = compute_isolated_margin_pct(
+            instrument_type=itype,
+            sl_pct=sl,
+            initial_margin_pct=spec.initial_margin_pct if spec is not None else 0.0,
+            maintenance_margin_pct=spec.maintenance_margin_pct if spec is not None else 0.0,
+            min_margin_pct=self.risk_gate.default_leverage_margin_pct,
+        )
+        pool_notional_cap = free_margin / eff_margin_pct
+        max_single_notional = cap * max(0.25, float(self.settings.max_futures_notional_mult))
+        if trial and active_book is self.position_book and self.risk_gate.open_risk_cap_inr > 0.0:
+            used_risk = sum(self.risk_gate.position_risk_at_stop_inr(p) for p in active_book.all_positions())
+            remaining = max(0.0, self.risk_gate.open_risk_cap_inr - used_risk)
+            headroom = min(1.0, max(0.0, remaining / max(risk_inr, 1.0) - 1.0))
+            ceiling = max_single_notional * (1.0 + headroom / 3.0)
+            max_single_notional = min(ceiling, remaining / loss_fraction, desired_notional)
+            if min(max_single_notional, pool_notional_cap) < lot_inr:
+                return None
+        capped_notional = min(desired_notional, max_single_notional)
+        target_notional = min(capped_notional, pool_notional_cap) if free_margin > 0.0 else capped_notional
+        if target_notional < lot_inr:
+            return None
+        return target_notional, min(cap_lots, int(min(max_single_notional, pool_notional_cap) / lot_inr))
+
+    @staticmethod
+    def _apply_spec_and_book_lot_caps(
+        itype: str, cap_lots: int, spec: ContractSpec | None, book: BookSnapshot | None, side: str
+    ) -> int:
         if spec is not None:
             if spec.position_size_limit > 0:
                 cap_lots = min(cap_lots, spec.position_size_limit)
@@ -515,10 +511,63 @@ class CryptoDeskDaemon:
             visible = int(sum(q for q in levels[:15] if q > 0))
             if visible > 0:
                 cap_lots = min(cap_lots, visible)
-        if cap_lots < 1:
+        return cap_lots
+
+    def _compute_sizing_limits(
+        self,
+        contract_value: float,
+        price: float | None,
+        *,
+        sl_pct: float | None = None,
+        instrument_type: str = "FUTURES",
+        target_notional_inr: float | None = None,
+        max_qty: int | None = None,
+        spec: ContractSpec | None = None,
+        book: BookSnapshot | None = None,
+        position_book: PositionBook | None = None,
+        capital_pool: float | None = None,
+        side: str = "BUY",
+        trial: bool = False,
+    ) -> tuple[int, int]:
+        """Compute (base_qty, cap_lots) using risk-parity sizing isolated to the target ledger."""
+        if price is None or price <= 0.0 or contract_value <= 0.0:
+            return 1, 1
+        lot_inr = price * contract_value * self.risk_gate.usd_inr_rate
+        if lot_inr <= 0.0:
+            return 1, 1
+
+        active_book = position_book or self.position_book
+        cap = (
+            max(1_000.0, float(capital_pool))
+            if capital_pool is not None
+            else self.risk_gate.rolling_capital
+        )
+        free_margin = max(0.0, cap * self.settings.max_capital_util_pct - self._compute_used_margin_inr(active_book))
+        itype = instrument_type.upper()
+        cap_lots = max_qty if max_qty is not None else (2_000 if itype == "OPTIONS" else 10_000)
+
+        if target_notional_inr is None:
+            computed = self._compute_default_target_notional(
+                itype=itype,
+                cap=cap,
+                free_margin=free_margin,
+                lot_inr=lot_inr,
+                sl_pct=sl_pct,
+                spec=spec,
+                active_book=active_book,
+                side=side,
+                trial=trial,
+                cap_lots=cap_lots,
+            )
+            if computed is None:
+                return 0, 0
+            target_notional_inr, cap_lots = computed
+
+        if target_notional_inr < lot_inr or cap_lots < 1:
             return 0, 0
+        cap_lots = self._apply_spec_and_book_lot_caps(itype, cap_lots, spec, book, side)
         qty = min(cap_lots, int(target_notional_inr // lot_inr))
-        if qty < 1:
+        if cap_lots < 1 or qty < 1:
             return 0, 0
         return qty, cap_lots
 
@@ -613,104 +662,92 @@ class CryptoDeskDaemon:
                 strat.pe_key = pe_key
             strat.qty = opt_qty
 
+    @staticmethod
+    def _extract_positive_ticker_price(row: Any, keys: tuple[str, ...]) -> float | None:
+        if not isinstance(row, dict):
+            return None
+        raw = next((row.get(k) for k in keys if row.get(k) is not None), None)
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+            return val if val > 0.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _fetch_live_products_and_tickers(self, fetch_live_products: bool) -> dict[str, dict[str, Any]]:
+        if not fetch_live_products:
+            self.resolver.load_from_cache()
+            return {}
+        try:
+            self.resolver.refresh_from_api()
+        except Exception as exc:
+            logger.warning("Delta /v2/products live fetch failed (%s); using cache/fallback", exc)
+            self.resolver.load_from_cache()
+        try:
+            return self.resolver.fetch_live_tickers()
+        except Exception as exc:
+            logger.warning("Delta /v2/tickers live fetch failed (%s); using fallback spot prices", exc)
+            return {}
+
+    def _bootstrap_underlying(
+        self, u: str, live_tickers: dict[str, dict[str, Any]], symbol_to_key: dict[str, str]
+    ) -> None:
+        perp = self.resolver.resolve_perpetual(u)
+        symbol_to_key[perp.trading_symbol] = perp.instrument_key
+        self.feature_bridge.register_symbol(perp.instrument_key, u)
+        spot_px = self._extract_positive_ticker_price(
+            live_tickers.get(perp.trading_symbol.upper()), ("spot_price", "mark_price", "close")
+        )
+        perp_qty = self._compute_paper_qty(
+            perp.contract_value, spot_px, sl_pct=0.015, instrument_type="FUTURES", spec=perp
+        )
+        ce_key, pe_key, opt_qty = "", "", 1
+        if u in OPTIONS_ENABLED_UNDERLYINGS:
+            ce = self.resolver.resolve_atm_option(u, "CE", spot_price=spot_px)
+            pe = self.resolver.resolve_atm_option(u, "PE", spot_price=spot_px)
+            ce_key, pe_key = ce.instrument_key, pe.instrument_key
+            symbol_to_key[ce.trading_symbol] = ce_key
+            symbol_to_key[pe.trading_symbol] = pe_key
+            self.feature_bridge.register_symbol(ce_key, u)
+            self.feature_bridge.register_symbol(pe_key, u)
+            opt_px = self._extract_positive_ticker_price(
+                live_tickers.get(ce.trading_symbol.upper()), ("mark_price", "close")
+            )
+            opt_qty = self._compute_paper_qty(
+                ce.contract_value, opt_px, sl_pct=0.25, instrument_type="OPTIONS", spec=ce
+            )
+        self.plugin_manager.bind_underlying(
+            u, perp_key=perp.instrument_key, ce_key=ce_key, pe_key=pe_key, qty=opt_qty, perp_qty=perp_qty
+        )
+        self._sync_live_option_bindings(u, ce_key, pe_key, opt_qty)
+
+    def _prune_stale_pending_option_signals(self, active_keys: set[str]) -> None:
+        for pkey in list(self._pending_signals.keys()):
+            if pkey in active_keys:
+                continue
+            remaining = [s for s in self._pending_signals[pkey] if s.instrument_type.upper() != "OPTIONS"]
+            if remaining:
+                self._pending_signals[pkey] = remaining
+            else:
+                self._pending_signals.pop(pkey, None)
+
     def bootstrap_universe(self, *, fetch_live_products: bool = True) -> dict[str, str]:
         """Resolve all 11 perpetuals + ATM options on BTC/ETH/XAUT and bind all 46 cartridges."""
-        live_tickers: dict[str, dict[str, Any]] = {}
-        if fetch_live_products:
-            try:
-                self.resolver.refresh_from_api()
-            except Exception as exc:
-                logger.warning("Delta /v2/products live fetch failed (%s); using cache/fallback", exc)
-                self.resolver.load_from_cache()
-            try:
-                live_tickers = self.resolver.fetch_live_tickers()
-            except Exception as exc:
-                logger.warning("Delta /v2/tickers live fetch failed (%s); using fallback spot prices", exc)
-        else:
-            self.resolver.load_from_cache()
-
+        live_tickers = self._fetch_live_products_and_tickers(fetch_live_products)
         symbol_to_key: dict[str, str] = {}
         with self._trade_lock:
             for u in SUPPORTED_UNDERLYINGS:
-                perp = self.resolver.resolve_perpetual(u)
-                symbol_to_key[perp.trading_symbol] = perp.instrument_key
-                self.feature_bridge.register_symbol(perp.instrument_key, u)
-                spot_px: float | None = None
-                t_row = live_tickers.get(perp.trading_symbol.upper())
-                if isinstance(t_row, dict):
-                    raw_px = t_row.get("spot_price") or t_row.get("mark_price") or t_row.get("close")
-                    if raw_px is not None:
-                        try:
-                            val = float(raw_px)
-                            if val > 0.0:
-                                spot_px = val
-                        except (TypeError, ValueError):
-                            spot_px = None
-                perp_qty = self._compute_paper_qty(
-                    perp.contract_value,
-                    spot_px,
-                    sl_pct=0.015,
-                    instrument_type="FUTURES",
-                    spec=perp,
-                )
-                ce_key = ""
-                pe_key = ""
-                opt_qty = 1
-                if u in OPTIONS_ENABLED_UNDERLYINGS:
-                    ce = self.resolver.resolve_atm_option(u, "CE", spot_price=spot_px)
-                    pe = self.resolver.resolve_atm_option(u, "PE", spot_price=spot_px)
-                    ce_key = ce.instrument_key
-                    pe_key = pe.instrument_key
-                    symbol_to_key[ce.trading_symbol] = ce_key
-                    symbol_to_key[pe.trading_symbol] = pe_key
-                    self.feature_bridge.register_symbol(ce_key, u)
-                    self.feature_bridge.register_symbol(pe_key, u)
-                    ce_row = live_tickers.get(ce.trading_symbol.upper()) or {}
-                    opt_px = None
-                    try:
-                        v = float(ce_row.get("mark_price") or ce_row.get("close") or 0.0)
-                        if v > 0.0:
-                            opt_px = v
-                    except (TypeError, ValueError):
-                        opt_px = None
-                    opt_qty = self._compute_paper_qty(
-                        ce.contract_value,
-                        opt_px,
-                        sl_pct=0.25,
-                        instrument_type="OPTIONS",
-                        spec=ce,
-                    )
-                self.plugin_manager.bind_underlying(
-                    u,
-                    perp_key=perp.instrument_key,
-                    ce_key=ce_key,
-                    pe_key=pe_key,
-                    qty=opt_qty,
-                    perp_qty=perp_qty,
-                )
-                self._sync_live_option_bindings(u, ce_key, pe_key, opt_qty)
-
-            # Preserve live WS + REST subscriptions for any open positions whose option strike rolled
+                self._bootstrap_underlying(u, live_tickers, symbol_to_key)
             for pos in (*self.position_book.all_positions(), *self.shadow_book.all_positions()):
                 sym = pos.instrument_key.split(":", 1)[-1].upper().strip()
                 if sym and sym not in symbol_to_key:
                     symbol_to_key[sym] = pos.instrument_key
-
             for key in self.rejected.keys:
                 symbol_to_key.setdefault(key.split(":", 1)[-1].upper(), key)
             self._symbol_to_key = dict(symbol_to_key)
-            active_keys = set(symbol_to_key.values())
-            for pkey in list(self._pending_signals.keys()):
-                if pkey not in active_keys:
-                    remaining = [
-                        s for s in self._pending_signals[pkey] if s.instrument_type.upper() != "OPTIONS"
-                    ]
-                    if remaining:
-                        self._pending_signals[pkey] = remaining
-                    else:
-                        self._pending_signals.pop(pkey, None)
+            self._prune_stale_pending_option_signals(set(symbol_to_key.values()))
             self.feed.set_subscriptions(symbol_to_key)
-            # Ensure BarBuilder includes every timeframe requested by active cartridges
             active_tfs = {
                 int(tf)
                 for rec in self.plugin_manager.records().values()
@@ -824,7 +861,13 @@ class CryptoDeskDaemon:
         eval_ts: int,
         shadow: bool = False,
     ) -> None:
-        self._last_gate_by_strategy[sig.strategy_id] = {
+        trial_reason = sig.meta.get("shadow_trial") if shadow else None
+        key = ("TRIAL" if trial_reason else "SHADOW" if shadow else "PAPER", sig.strategy_id)
+        passed, blocked = self._gate_counts.get(key, (0, 0))
+        self._gate_counts[key] = (passed + int(allowed), blocked + int(not allowed))
+        target = self._trial_results if trial_reason else self._last_gate_by_strategy
+        target[sig.strategy_id] = {
+            "trial": trial_reason,
             "topic": "gate_pass" if allowed else "gate_block",
             "reason": reason,
             "side": sig.side,
@@ -840,6 +883,7 @@ class CryptoDeskDaemon:
                         {
                             "strategy_id": sig.strategy_id,
                             "book": "SHADOW" if shadow else "PAPER",
+                            "shadow_trial": trial_reason,
                             "soft_gate": sig.meta.get("soft_gate", ""),
                             "lot_cap": sig.meta.get("lot_cap"),
                             "signal_id": sig.signal_id,
@@ -917,6 +961,39 @@ class CryptoDeskDaemon:
             return
         pending[:] = [ts for ts in pending if ts > cutoff]
 
+    def _check_flip_hard_guards(
+        self, u: str, opp_positions: list[Position], eval_ts: int
+    ) -> tuple[str | None, dict[str, Any], list[float], float]:
+        last_flip_ts = self._last_flip_ts_by_underlying.get(u, 0)
+        if last_flip_ts > 0 and (eval_ts - last_flip_ts) < 30 * 60_000:
+            return "FLIP_COOLDOWN_30M", {"guard": "FLIP_COOLDOWN_30M"}, [], 0.0
+        opp_r_values: list[float] = []
+        min_held_min = 1e9
+        for pos in opp_positions:
+            held_min = max(0.0, (eval_ts - pos.opened_ts_ms) / 60_000.0)
+            min_held_min = min(min_held_min, held_min)
+            if held_min < 15.0:
+                return "MIN_HOLD_15M", {"guard": "MIN_HOLD_15M", "held_min": round(held_min, 1)}, [], min_held_min
+            r_now = (pos.unrealized_pnl / pos.initial_risk_inr) if pos.initial_risk_inr > 0.0 else 0.0
+            opp_r_values.append(r_now)
+            if pos.trail_active or r_now >= 0.75:
+                return (
+                    "PROTECT_WINNER",
+                    {"guard": "PROTECT_WINNER", "trail_active": pos.trail_active, "opp_r": round(r_now, 2)},
+                    opp_r_values,
+                    min_held_min,
+                )
+        return None, {}, opp_r_values, min_held_min
+
+    def _score_flip_leader_factor(self, u: str, u_reg: dict[str, Any], u_gap: float, sign: float) -> int:
+        if u in {"ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"}:
+            btc_gap = float((self._regime_1h.get("BTC") or {}).get("ema_gap_pct") or 0.0) * sign
+            return 20 if btc_gap >= 0.0020 else (10 if btc_gap > 0.0003 else 0)
+        u_atr = float(u_reg.get("atr_pct") or 0.0)
+        if u_gap >= 0.0015 and u_atr >= 0.0010:
+            return 20
+        return 10 if (u_gap > 0.0003 and u_atr >= 0.0004) else 0
+
     def _score_opposite_futures_flip(
         self,
         sig: Signal,
@@ -937,87 +1014,30 @@ class CryptoDeskDaemon:
         new_dir = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
         sign = 1.0 if new_dir == "BULL" else -1.0
 
-        # Hard anti-whipsaw gates
-        last_flip_ts = self._last_flip_ts_by_underlying.get(u, 0)
-        if last_flip_ts > 0 and (eval_ts - last_flip_ts) < 30 * 60_000:
-            return False, 0, "FLIP_COOLDOWN_30M", {"guard": "FLIP_COOLDOWN_30M"}
+        guard, guard_meta, opp_r_values, min_held_min = self._check_flip_hard_guards(u, opp_positions, eval_ts)
+        if guard is not None:
+            return False, 0, guard, guard_meta
 
-        opp_r_values: list[float] = []
-        min_held_min = 1e9
-        for pos in opp_positions:
-            held_min = max(0.0, (eval_ts - pos.opened_ts_ms) / 60_000.0)
-            min_held_min = min(min_held_min, held_min)
-            if held_min < 15.0:
-                return False, 0, "MIN_HOLD_15M", {"guard": "MIN_HOLD_15M", "held_min": round(held_min, 1)}
-            r_now = (pos.unrealized_pnl / pos.initial_risk_inr) if pos.initial_risk_inr > 0.0 else 0.0
-            opp_r_values.append(r_now)
-            if pos.trail_active or r_now >= 0.75:
-                return (
-                    False,
-                    0,
-                    "PROTECT_WINNER",
-                    {"guard": "PROTECT_WINNER", "trail_active": pos.trail_active, "opp_r": round(r_now, 2)},
-                )
-
-        # Factor 1: Own-coin 1h regime alignment (0..30)
         u_reg = self._regime_1h.get(u) or {}
         u_gap = float(u_reg.get("ema_gap_pct") or 0.0) * sign
-        if u_gap >= 0.0025:
-            s_regime = 30
-        elif u_gap >= 0.0010:
-            s_regime = 20
-        elif u_gap > 0.0002:
-            s_regime = 10
-        else:
-            s_regime = 0
-
-        # Factor 2: Leader / macro 1h alignment (0..20)
-        if u in {"ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"}:
-            btc_reg = self._regime_1h.get("BTC") or {}
-            btc_gap = float(btc_reg.get("ema_gap_pct") or 0.0) * sign
-            if btc_gap >= 0.0020:
-                s_leader = 20
-            elif btc_gap > 0.0003:
-                s_leader = 10
-            else:
-                s_leader = 0
-        else:
-            u_atr = float(u_reg.get("atr_pct") or 0.0)
-            if u_gap >= 0.0015 and u_atr >= 0.0010:
-                s_leader = 20
-            elif u_gap > 0.0003 and u_atr >= 0.0004:
-                s_leader = 10
-            else:
-                s_leader = 0
-
-        # Factor 3: Strategy archetype hierarchy (0..20)
+        s_regime = 30 if u_gap >= 0.0025 else (20 if u_gap >= 0.0010 else (10 if u_gap > 0.0002 else 0))
+        s_leader = self._score_flip_leader_factor(u, u_reg, u_gap, sign)
         sid_l = sig.strategy_id.lower()
-        if any(k in sid_l for k in ("trend_breakout", "vol_squeeze", "trend_pullback")):
-            s_arch = 20
-        else:
-            s_arch = 8
-
-        # Factor 4: Existing opposing trade health / underwater confirmation (0..20)
+        s_arch = 20 if any(k in sid_l for k in ("trend_breakout", "vol_squeeze", "trend_pullback")) else 8
         avg_opp_r = sum(opp_r_values) / max(len(opp_r_values), 1)
         if avg_opp_r <= -0.50:
             s_health = 20
         elif avg_opp_r < 0.0:
             s_health = 12
-        elif avg_opp_r <= 0.30 and min_held_min >= 45.0:
-            s_health = 5
         else:
-            s_health = 0
+            s_health = 5 if (avg_opp_r <= 0.30 and min_held_min >= 45.0) else 0
 
-        # Factor 5: Microstructure & funding alignment (0..10)
-        mkt = self._market_telemetry.get(u) or {}
-        fr = float(mkt.get("funding_rate") or 0.0)
+        fr = float((self._market_telemetry.get(u) or {}).get("funding_rate") or 0.0)
         funding_ok = (fr <= 0.0005) if new_dir == "BULL" else (fr >= -0.0005)
         if spread_bps is not None and spread_bps <= 15.0 and funding_ok:
             s_micro = 10
-        elif spread_bps is not None and spread_bps <= 30.0:
-            s_micro = 5
         else:
-            s_micro = 0
+            s_micro = 5 if (spread_bps is not None and spread_bps <= 30.0) else 0
 
         total = s_regime + s_leader + s_arch + s_health + s_micro
         breakdown = {
@@ -1035,16 +1055,14 @@ class CryptoDeskDaemon:
 
     @staticmethod
     def _signal_idempotency_key(sig: Signal) -> str:
-        if sig.strategy_id and sig.ts_ms > 0:
-            return f"{sig.strategy_id}:{int(sig.ts_ms)}:{sig.side.upper()}"
-        return ""
+        return PositionBook.entry_key(sig)
 
     def _db_has_open_duplicate(
         self,
         store: Any,
         sig: Signal,
         direction: str,
-    ) -> bool:
+    ) -> bool | None:
         """Cross-process guard: any open row or executed candle idempotency key blocks a duplicate entry."""
         try:
             rows = store.query(
@@ -1064,8 +1082,8 @@ class CryptoDeskDaemon:
                     return True
             return False
         except Exception:
-            logger.warning("Duplicate pre-check failed; proceeding", exc_info=True)
-            return False
+            logger.exception("Duplicate pre-check failed; blocking entry")
+            return None
 
     def _duplicate_entry_block(
         self,
@@ -1073,15 +1091,81 @@ class CryptoDeskDaemon:
         sig: Signal,
         direction: str,
     ) -> str | None:
-        if self._db_has_open_duplicate(store, sig, direction):
+        duplicate = self._db_has_open_duplicate(store, sig, direction)
+        if duplicate is None:
+            return "DUPLICATE_CHECK_UNAVAILABLE"
+        if duplicate:
             return "DUPLICATE_POSITION_DB"
-        key = (sig.strategy_id, sig.instrument_key, direction)
+        ledger = "SHADOW" if store is self.shadow_store else "PAPER"
+        key = (ledger, sig.strategy_id, sig.instrument_key, direction)
         last = self._last_entry_key_ts.get(key, 0)
         if last and (now_ms() - last) < 10_000:
             return "DUPLICATE_ENTRY_COOLDOWN"
         return None
 
-    def _evaluate_regime_gate(self, sig: Signal, *, trial: bool = False) -> tuple[str | None, float, str]:
+    def _evaluate_btc_regime_gate(
+        self, *, u: str, direction: str, btc_gate: str, exempt_btc: bool, trial: bool, lenient: bool
+    ) -> tuple[str | None, float, list[str]]:
+        btc_reg = self._regime_1h.get("BTC")
+        if not btc_reg:
+            return None, 1.0, []
+        gap = float(btc_reg.get("ema_gap_pct") or 0.0)
+        opposing = -gap if direction == "BULL" else gap
+        opp_label = "BEAR" if direction == "BULL" else "BULL"
+        if btc_gate == "BTC_TREND_ALIGN":
+            if opposing <= 0.0010:
+                return None, 1.0, []
+            if not lenient and opposing > 0.0025:
+                return f"BTC_TREND_ALIGN_{opp_label}_BLOCK", 1.0, []
+            return None, 0.5, [f"SOFT:BTC_TREND_ALIGN_{opp_label}"]
+        if btc_gate == "NONE" or exempt_btc or u not in {"ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"}:
+            return None, 1.0, []
+        if opposing <= 0.0020:
+            return None, 1.0, []
+        own_gap = float((self._regime_1h.get(u) or {}).get("ema_gap_pct") or 0.0)
+        aligned = own_gap > 0.0015 if direction == "BULL" else own_gap < -0.0015
+        probe = trial and 0.004 <= opposing < 0.008
+        if not lenient and not probe and opposing >= 0.0040:
+            return f"BTC_1H_{opp_label}_BLOCK", 1.0, []
+        tags = [f"SOFT:BTC_1H_{opp_label}"]
+        scale = 0.5
+        if probe:
+            scale *= 0.5
+            tags.append("PAPER_BTC_DIVERGENCE")
+            if not aligned:
+                tags.append("BTC_OPPOSITION_TRIAL")
+        return None, scale, tags
+
+    def _evaluate_own_1h_regime_gate(
+        self, *, u: str, itype: str, direction: str, btc_gate: str, strategy_id: str, lenient: bool
+    ) -> tuple[str | None, float, list[str]]:
+        u_reg = self._regime_1h.get(u)
+        if not u_reg:
+            return None, 1.0, []
+        soft_scale = 1.0
+        soft_tags: list[str] = []
+        if itype == "FUTURES" and btc_gate != "NONE" and any(
+            k in strategy_id for k in ("trend_breakout", "vol_squeeze")
+        ):
+            u_gap = float(u_reg.get("ema_gap_pct") or 0.0)
+            opposing = -u_gap if direction == "BULL" else u_gap
+            if opposing >= 0.0015:
+                if not lenient:
+                    return "OWN_1H_TREND_MISMATCH", 1.0, []
+                soft_scale *= 0.5
+                soft_tags.append("SOFT:OWN_1H_TREND_MISMATCH")
+            elif opposing > 0.0002:
+                soft_scale *= 0.5
+                soft_tags.append("SOFT:OWN_1H_TREND_MISMATCH")
+        if any(k in strategy_id for k in ("trend_breakout", "opt_momentum")):
+            min_1h_atr = 0.0002 if u in {"XAUT", "SLVON"} else 0.0004
+            if float(u_reg.get("atr_pct") or 0.0) < min_1h_atr:
+                return "1H_LOW_ATR_CHOP", 1.0, []
+        return None, soft_scale, soft_tags
+
+    def _evaluate_regime_gate(
+        self, sig: Signal, *, trial: bool = False, test_alignment: bool = False
+    ) -> tuple[str | None, float, str]:
         """Evaluate 1h regime & ATR chop guards, returning (hard_block, soft_scale, soft_tag)."""
         u = sig.underlying.upper()
         itype = sig.instrument_type.upper()
@@ -1090,72 +1174,27 @@ class CryptoDeskDaemon:
         exempt_btc = any(
             k in sig.strategy_id for k in ("vwap_reversion", "basis_spot", "iron_condor", "inside_bar", "fakeout_trap")
         )
-        soft_scale = 1.0
-        soft_tags: list[str] = []
         lenient = bool(self.settings.paper_lenient_mode)
 
-        if btc_gate == "BTC_TREND_ALIGN":
-            btc_reg = self._regime_1h.get("BTC")
-            if btc_reg:
-                gap = float(btc_reg.get("ema_gap_pct") or 0.0)
-                if direction == "BULL" and gap < -0.0010:
-                    if not lenient and gap < -0.0025:
-                        return "BTC_TREND_ALIGN_BEAR_BLOCK", 1.0, ""
-                    soft_scale *= 0.5
-                    soft_tags.append("SOFT:BTC_TREND_ALIGN_BEAR")
-                elif direction == "BEAR" and gap > 0.0010:
-                    if not lenient and gap > 0.0025:
-                        return "BTC_TREND_ALIGN_BULL_BLOCK", 1.0, ""
-                    soft_scale *= 0.5
-                    soft_tags.append("SOFT:BTC_TREND_ALIGN_BULL")
-        elif btc_gate != "NONE" and u in {"ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"} and not exempt_btc:
-            btc_reg = self._regime_1h.get("BTC")
-            if btc_reg:
-                gap = float(btc_reg.get("ema_gap_pct") or 0.0)
-                own_gap = float((self._regime_1h.get(u) or {}).get("ema_gap_pct") or 0)
-                aligned = own_gap > 0.0015 if direction == "BULL" else own_gap < -0.0015
-                probe = trial and aligned and 0.004 <= abs(gap) < 0.008
-                if direction == "BULL" and gap < -0.0020:
-                    if not lenient and not probe and gap <= -0.0040:
-                        return "BTC_1H_BEAR_BLOCK", 1.0, ""
-                    soft_scale *= 0.5
-                    soft_tags.append("SOFT:BTC_1H_BEAR")
-                elif direction == "BEAR" and gap > 0.0020:
-                    if not lenient and not probe and gap >= 0.0040:
-                        return "BTC_1H_BULL_BLOCK", 1.0, ""
-                    soft_scale *= 0.5
-                    soft_tags.append("SOFT:BTC_1H_BULL")
-                if probe and soft_tags:
-                    soft_scale *= 0.5
-                    soft_tags.append("PAPER_BTC_DIVERGENCE")
-
-        if itype == "FUTURES" and btc_gate != "NONE" and any(
-            k in sig.strategy_id for k in ("trend_breakout", "vol_squeeze")
-        ):
-            u_reg = self._regime_1h.get(u)
-            if u_reg:
-                u_gap = float(u_reg.get("ema_gap_pct") or 0.0)
-                if (direction == "BULL" and u_gap <= -0.0015) or (direction == "BEAR" and u_gap >= 0.0015):
-                    if not lenient:
-                        return "OWN_1H_TREND_MISMATCH", 1.0, ""
-                    soft_scale *= 0.5
-                    soft_tags.append("SOFT:OWN_1H_TREND_MISMATCH")
-                elif (direction == "BULL" and u_gap < -0.0002) or (direction == "BEAR" and u_gap > 0.0002):
-                    soft_scale *= 0.5
-                    soft_tags.append("SOFT:OWN_1H_TREND_MISMATCH")
-
-        if any(k in sig.strategy_id for k in ("trend_breakout", "opt_momentum")):
-            u_reg = self._regime_1h.get(u)
-            if u_reg:
-                min_1h_atr = 0.0002 if u in {"XAUT", "SLVON"} else 0.0004
-                if float(u_reg.get("atr_pct") or 0.0) < min_1h_atr:
-                    return "1H_LOW_ATR_CHOP", 1.0, ""
+        block, btc_scale, soft_tags = self._evaluate_btc_regime_gate(
+            u=u, direction=direction, btc_gate=btc_gate, exempt_btc=exempt_btc, trial=trial, lenient=lenient
+        )
+        if test_alignment and block and block.startswith("BTC_TREND_ALIGN_"):
+            block = None
+        if block is not None:
+            return block, 1.0, ""
+        own_block, own_scale, own_tags = self._evaluate_own_1h_regime_gate(
+            u=u, itype=itype, direction=direction, btc_gate=btc_gate, strategy_id=sig.strategy_id, lenient=lenient
+        )
+        if own_block is not None:
+            return own_block, 1.0, ""
+        soft_scale = btc_scale * own_scale
+        soft_tags.extend(own_tags)
 
         clk_mult, clk_tag = self._evaluate_session_clock_gate(sig)
         if clk_tag:
             soft_scale *= clk_mult
             soft_tags.append(clk_tag)
-
         if "PAPER_BTC_DIVERGENCE" in soft_tags:
             soft_scale = 0.25
         return None, max(0.25, min(1.5, soft_scale)), ",".join(soft_tags)
@@ -1199,48 +1238,51 @@ class CryptoDeskDaemon:
             tags.append("CLK:UTC21_REBOUND_1.15X")
         return round(mult, 3), ",".join(tags)
 
+    def _check_option_tick_quality(self, sig: Signal, spec: ContractSpec, u: str) -> str | None:
+        opt_tick = self._last_ticks.get(sig.instrument_key)
+        if opt_tick is None:
+            return None
+        if opt_tick.ltp < max(spec.tick_size * 5.0, 0.5):
+            return "OPT_TOO_CHEAP_TICK_NOISE"
+        if opt_tick.delta is None:
+            return None
+        abs_delta = abs(float(opt_tick.delta))
+        if not self.settings.paper_lenient_mode and not (0.20 <= abs_delta <= 0.80):
+            return f"OPT_DELTA_OUT_OF_BAND:{opt_tick.delta:.2f}"
+        if sig.side.upper() == "BUY" and str(sig.meta.get("defined_spread") or "") != "1":
+            min_buy_delta = 0.40 if u == "XAUT" else 0.35
+            if abs_delta < min_buy_delta:
+                return f"OPT_OTM_FRICTION_BAN:{u}:{abs_delta:.2f}<{min_buy_delta:.2f}"
+        return None
+
     def _check_option_quality_and_fee(self, sig: Signal, spec: ContractSpec | None) -> str | None:
         """Check option tick noise, delta bounds, OTM friction guard, and calibrated round-trip fee drag."""
         if sig.instrument_type.upper() != "OPTIONS" or spec is None:
             return None
         u = sig.underlying.upper()
-        opt_tick = self._last_ticks.get(sig.instrument_key)
-        if opt_tick is not None:
-            if opt_tick.ltp < max(spec.tick_size * 5.0, 0.5):
-                return "OPT_TOO_CHEAP_TICK_NOISE"
-            if opt_tick.delta is not None:
-                abs_delta = abs(float(opt_tick.delta))
-                if not self.settings.paper_lenient_mode and not (0.20 <= abs_delta <= 0.80):
-                    return f"OPT_DELTA_OUT_OF_BAND:{opt_tick.delta:.2f}"
-                # Empirical Delta friction guard: single-leg OTM buys (<0.35d; XAUT <0.40d) suffer 18-32% RT friction
-                if sig.side.upper() == "BUY" and str(sig.meta.get("defined_spread") or "") != "1":
-                    min_buy_delta = 0.40 if u == "XAUT" else 0.35
-                    if abs_delta < min_buy_delta:
-                        return f"OPT_OTM_FRICTION_BAN:{u}:{abs_delta:.2f}<{min_buy_delta:.2f}"
-        if sig.ref_price > 0.0 and sig.qty > 0:
-            perp_spec = self.resolver.resolve_perpetual(u)
-            perp_tick = self._last_ticks.get(perp_spec.instrument_key)
-            spot_px = (perp_tick.spot_price or perp_tick.mark_price or perp_tick.ltp) if perp_tick else None
-            is_maker_opt = str(sig.meta.get("order_type") or "").upper() == "MAKER"
-            one_way = calculate_delta_charges(
-                spec=spec,
-                fill_price=sig.ref_price,
-                qty=sig.qty,
-                usd_inr_rate=self.broker.usd_inr_rate,
-                is_maker=is_maker_opt,
-                spot_price=spot_px,
-            )
-            rt_charges = one_way.total_charges_inr * 2.0
-            prem_val_inr = sig.ref_price * sig.qty * spec.contract_value * self.broker.usd_inr_rate
-            if prem_val_inr > 0.0:
-                fee_pct = rt_charges / prem_val_inr
-                tgt_pct = (
-                    float(sig.exit_plan.target_pct)
-                    if (sig.exit_plan and sig.exit_plan.target_pct > 0)
-                    else 0.45
-                )
-                if fee_pct > 0.035 or fee_pct > (tgt_pct * 0.10):
-                    return f"OPT_FEE_DRAG_TOO_HIGH:{fee_pct * 100.0:.1f}%"
+        tick_block = self._check_option_tick_quality(sig, spec, u)
+        if tick_block is not None:
+            return tick_block
+        if sig.ref_price <= 0.0 or sig.qty <= 0:
+            return None
+        perp_spec = self.resolver.resolve_perpetual(u)
+        perp_tick = self._last_ticks.get(perp_spec.instrument_key)
+        spot_px = (perp_tick.spot_price or perp_tick.mark_price or perp_tick.ltp) if perp_tick else None
+        one_way = calculate_delta_charges(
+            spec=spec,
+            fill_price=sig.ref_price,
+            qty=sig.qty,
+            usd_inr_rate=self.broker.usd_inr_rate,
+            is_maker=str(sig.meta.get("order_type") or "").upper() == "MAKER",
+            spot_price=spot_px,
+        )
+        prem_val_inr = sig.ref_price * sig.qty * spec.contract_value * self.broker.usd_inr_rate
+        if prem_val_inr <= 0.0:
+            return None
+        fee_pct = (one_way.total_charges_inr * 2.0) / prem_val_inr
+        tgt_pct = float(sig.exit_plan.target_pct) if (sig.exit_plan and sig.exit_plan.target_pct > 0) else 0.45
+        if fee_pct > 0.035 or fee_pct > (tgt_pct * 0.10):
+            return f"OPT_FEE_DRAG_TOO_HIGH:{fee_pct * 100.0:.1f}%"
         return None
 
     @staticmethod
@@ -1256,6 +1298,30 @@ class CryptoDeskDaemon:
         new_qty = min(new_qty, int(sig.meta.get("lot_cap", new_qty)))
         return msgspec.structs.replace(sig, qty=new_qty, meta=new_meta)
 
+    def _check_contract_and_concurrency_filters(
+        self, sig: Signal, spec: ContractSpec | None, u: str, itype: str, direction: str
+    ) -> str | None:
+        if spec is not None:
+            if spec.trading_status and spec.trading_status.lower() != "operational":
+                return f"CONTRACT_NOT_OPERATIONAL:{spec.trading_status}"
+            if spec.only_reduce_only:
+                return "CONTRACT_REDUCE_ONLY"
+        block = self._duplicate_entry_block(self.store, sig, direction)
+        if block is not None:
+            return block
+        same_dir_open = [
+            p
+            for p in self.position_book.all_positions()
+            if p.instrument_type.upper() == itype
+            and p.underlying.upper() == u
+            and (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() == direction
+        ]
+        if itype == "OPTIONS" and same_dir_open:
+            return "OPT_UNDERLYING_ALREADY_OPEN"
+        if itype == "FUTURES" and len(same_dir_open) >= 2:
+            return "FUT_MAX_SAME_DIR_OPEN"
+        return None
+
     def _check_strategy_filters(
         self, sig: Signal, spec: ContractSpec | None, *, trial: bool = False
     ) -> tuple[str | None, float, str]:
@@ -1267,39 +1333,13 @@ class CryptoDeskDaemon:
             return "STRATEGY_POSITION_OPEN", 1.0, ""
         if self._last_entry_candle_ts.get(("PAPER", sig.strategy_id)) == sig.ts_ms:
             return "DUPLICATE_CANDLE_GUARD", 1.0, ""
-        if spec is not None:
-            if spec.trading_status and spec.trading_status.lower() != "operational":
-                return f"CONTRACT_NOT_OPERATIONAL:{spec.trading_status}", 1.0, ""
-            if spec.only_reduce_only:
-                return "CONTRACT_REDUCE_ONLY", 1.0, ""
 
         u = sig.underlying.upper()
         itype = sig.instrument_type.upper()
         direction = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
-        block = self._duplicate_entry_block(self.store, sig, direction)
-        if block is not None:
-            return block, 1.0, ""
-        if itype == "OPTIONS":
-            for open_pos in self.position_book.all_positions():
-                open_dir = (
-                    open_pos.direction or ("BULL" if open_pos.side.upper() == "BUY" else "BEAR")
-                ).upper()
-                if (
-                    open_pos.instrument_type.upper() == "OPTIONS"
-                    and open_pos.underlying.upper() == u
-                    and open_dir == direction
-                ):
-                    return "OPT_UNDERLYING_ALREADY_OPEN", 1.0, ""
-        elif itype == "FUTURES":
-            same_dir_open = [
-                p
-                for p in self.position_book.all_positions()
-                if p.instrument_type.upper() == "FUTURES"
-                and p.underlying.upper() == u
-                and (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() == direction
-            ]
-            if len(same_dir_open) >= 2:
-                return "FUT_MAX_SAME_DIR_OPEN", 1.0, ""
+        conc_block = self._check_contract_and_concurrency_filters(sig, spec, u, itype, direction)
+        if conc_block is not None:
+            return conc_block, 1.0, ""
 
         reg_1h = self._regime_1h.get(u)
         if reg_1h is None:
@@ -1312,7 +1352,6 @@ class CryptoDeskDaemon:
         regime_block, soft_scale, soft_tag = self._evaluate_regime_gate(sig, trial=trial)
         if regime_block is not None:
             return regime_block, 1.0, ""
-
         opt_block = self._check_option_quality_and_fee(sig, spec)
         if opt_block is not None:
             return opt_block, 1.0, ""
@@ -1416,6 +1455,99 @@ class CryptoDeskDaemon:
                 ctx["ask_iv"] = tick.ask_iv
         return {k: v for k, v in ctx.items() if v is not None}
 
+    def _resolve_option_spot_price(self, underlying: str, instrument_type: str) -> float | None:
+        if instrument_type.upper() != "OPTIONS":
+            return None
+        perp_spec = self.resolver.resolve_perpetual(underlying)
+        perp_tick = self._last_ticks.get(perp_spec.instrument_key)
+        return (perp_tick.spot_price or perp_tick.mark_price or perp_tick.ltp) if perp_tick else None
+
+    def _check_shadow_preconditions(
+        self, sig: Signal, spec: ContractSpec | None, spread_bps: float | None
+    ) -> str | None:
+        if self.shadow_book.has_open_for_strategy(sig.strategy_id):
+            return "SHADOW_ALREADY_OPEN"
+        if self._last_entry_candle_ts.get(("SHADOW", sig.strategy_id)) == sig.ts_ms:
+            return "DUPLICATE_CANDLE_GUARD"
+        if spec is not None:
+            if spec.trading_status and spec.trading_status.lower() != "operational":
+                return f"CONTRACT_NOT_OPERATIONAL:{spec.trading_status}"
+            if spec.only_reduce_only:
+                return "CONTRACT_REDUCE_ONLY"
+        if spread_bps is not None and sig.exit_plan and sig.exit_plan.max_spread_bps:
+            if spread_bps > sig.exit_plan.max_spread_bps:
+                return "SHADOW_SPREAD_TOO_WIDE"
+        direction = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
+        return self._duplicate_entry_block(self.shadow_store, sig, direction)
+
+    def _route_shadow_trial(self, sig: Signal, reason: str, ts: int) -> None:
+        """Keep the paper rejection intact. Only the selected veto is under test."""
+        if sig.instrument_type != "FUTURES" or not self.settings.paper_allocation_trial:
+            return
+        trial = msgspec.structs.replace(sig, meta={**sig.meta, "shadow_trial": reason})
+        try:
+            book = self._books.get(sig.instrument_key)
+            spread = self._live_spread_bps(book, None, eval_ts=ts)
+            trial, result = self._try_shadow_trial(trial, reason, ts, book, spread)
+            self._record_gate_event(
+                trial, allowed=result == "SHADOW_OK", reason=result, spread_bps=spread, eval_ts=ts, shadow=True
+            )
+        except Exception:
+            logger.exception("Shadow trial failed for %s", sig.strategy_id)
+
+    def _try_shadow_trial(
+        self, sig: Signal, reason: str, ts: int, book: BookSnapshot | None, spread: float | None
+    ) -> tuple[Signal, str]:
+        spec = self.resolver.get_spec(sig.instrument_key)
+        if not spec or spec.contract_value <= 0 or not sig.exit_plan:
+            return sig, "INVALID_TRIAL_CONTRACT_OR_PLAN"
+        if self.risk_gate.halted or sig.underlying.upper() in self.risk_gate.paused_underlyings:
+            return sig, "DESK_OR_UNDERLYING_PAUSED"
+        if self._check_cancel_only_block(sig, spec, ts):
+            return sig, "EXCHANGE_CANCEL_ONLY"
+        if (not book or not 0 < book.ts_ms <= ts or ts - book.ts_ms > self.risk_gate.max_feed_age_ms
+                or spread is None or not book.bid_qtys or not book.ask_qtys):
+            return sig, "MISSING_FRESH_TRIAL_BOOK"
+        regime = self._regime_1h.get(sig.underlying.upper())
+        if not regime or not 0 <= ts - int(regime.get("ts_ms") or 0) <= 10_800_000:
+            return sig, "MISSING_FRESH_TRIAL_REGIME"
+        if min(book.bid_qtys[0], book.ask_qtys[0]) <= 0:
+            return sig, "EMPTY_TRIAL_BOOK"
+        if not reason.startswith("REGIME_VETO_FREIGHT_TRAIN:"):
+            veto = self._check_staged_entry_veto(sig, ts)
+            if veto:
+                return sig, veto
+        sig = self._size_signal_for_capital(sig, spec, book=book, is_shadow=True)
+        if sig.qty < 1:
+            return sig, "SHADOW_NO_AFFORDABLE_RISK_LOT"
+        # Session adjustments must not increase the order after this risk check.
+        sig = msgspec.structs.replace(sig, meta={**sig.meta, "lot_cap": str(sig.qty)})
+        # A fresh gate keeps drawdown and halt mutations out of the paper ledger.
+        gate = RiskGate(
+            initial_capital=self.settings.shadow_capital_pool,
+            max_capital_util_pct=self.settings.max_capital_util_pct,
+            daily_loss_limit_pct=self.settings.daily_loss_limit_pct,
+            usd_inr_rate=self.risk_gate.usd_inr_rate,
+            default_leverage_margin_pct=self.settings.futures_min_margin_pct,
+            max_open_risk_pct_of_daily_sl=self.settings.open_risk_pct_of_daily_sl,
+        )
+        daily = self.shadow_store.query(
+            "SELECT SUM(net_pnl) AS pnl FROM trades WHERE closed_ts_ms >= ?", (ts - ts % 86_400_000,)
+        )[0]["pnl"]
+        gate.hydrate_pnl(daily_realized_inr=float(daily or 0), cumulative_realized_inr=self._shadow_cumulative_pnl)
+        decision = gate.evaluate(
+            sig, open_positions=self.shadow_book.all_positions(), contract_value=spec.contract_value,
+            initial_margin_pct=spec.initial_margin_pct, maintenance_margin_pct=spec.maintenance_margin_pct,
+            last_feed_ts_ms=book.ts_ms, now_ts_ms=ts, spread_bps=spread, require_spread=True,
+            top_book_qty=min(book.bid_qtys[0], book.ask_qtys[0]), require_depth=True,
+        )
+        if not decision.allowed:
+            return sig, decision.reason
+        _, result = self._process_shadow_signal(
+            sig, spec, book, spread, ts, shadow_reason=reason, test_alignment=reason.startswith("BTC_TREND_ALIGN_")
+        )
+        return sig, result
+
     def _process_shadow_signal(
         self,
         sig: Signal,
@@ -1425,28 +1557,13 @@ class CryptoDeskDaemon:
         eval_ts: int,
         *,
         shadow_reason: str = "",
+        test_alignment: bool = False,
     ) -> tuple[Position | None, str]:
         """Execute a SHADOW A/B variant or budget-overflow signal in isolated shadow_desk.db."""
-        if self.shadow_book.has_open_for_strategy(sig.strategy_id):
-            return None, "SHADOW_ALREADY_OPEN"
-        if self._last_entry_candle_ts.get(("SHADOW", sig.strategy_id)) == sig.ts_ms:
-            return None, "DUPLICATE_CANDLE_GUARD"
-        if spec is not None:
-            if spec.trading_status and spec.trading_status.lower() != "operational":
-                return None, f"CONTRACT_NOT_OPERATIONAL:{spec.trading_status}"
-            if spec.only_reduce_only:
-                return None, "CONTRACT_REDUCE_ONLY"
-        if spread_bps is not None and sig.exit_plan and sig.exit_plan.max_spread_bps:
-            if spread_bps > sig.exit_plan.max_spread_bps:
-                return None, "SHADOW_SPREAD_TOO_WIDE"
-
-        itype = sig.instrument_type.upper()
-        direction = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
-        block = self._duplicate_entry_block(self.shadow_store, sig, direction)
-        if block is not None:
-            return None, block
-
-        regime_block, soft_scale, soft_tag = self._evaluate_regime_gate(sig)
+        pre_block = self._check_shadow_preconditions(sig, spec, spread_bps)
+        if pre_block is not None:
+            return None, pre_block
+        regime_block, soft_scale, soft_tag = self._evaluate_regime_gate(sig, test_alignment=test_alignment)
         if regime_block is not None:
             return None, regime_block
         opt_block = self._check_option_quality_and_fee(sig, spec)
@@ -1454,13 +1571,7 @@ class CryptoDeskDaemon:
             return None, opt_block
         sig = self._apply_soft_scale(sig, soft_scale, soft_tag)
 
-        spot_px = None
-        if itype == "OPTIONS":
-            perp_spec = self.resolver.resolve_perpetual(sig.underlying)
-            perp_tick = self._last_ticks.get(perp_spec.instrument_key)
-            if perp_tick:
-                spot_px = perp_tick.spot_price or perp_tick.mark_price or perp_tick.ltp
-
+        spot_px = self._resolve_option_spot_price(sig.underlying, sig.instrument_type)
         order = self.broker.execute_signal(sig, spec=spec, book=book, spot_price=spot_px, ts_ms=eval_ts)
         entry_ctx = self._collect_trade_context(
             underlying=sig.underlying,
@@ -1491,8 +1602,17 @@ class CryptoDeskDaemon:
             return None, "DUPLICATE_IDEMPOTENCY_GUARD"
         self._last_entry_candle_ts[("SHADOW", sig.strategy_id)] = sig.ts_ms
         sig_dir = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
-        self._last_entry_key_ts[(sig.strategy_id, sig.instrument_key, sig_dir)] = eval_ts
+        self._last_entry_key_ts[("SHADOW", sig.strategy_id, sig.instrument_key, sig_dir)] = eval_ts
         return pos, "SHADOW_OK"
+
+    @staticmethod
+    def _maker_exit(pos: Position, exit_reason: str) -> bool:
+        is_maker_strat = "MAKER" in (pos.entry_context_json or "").upper() or (
+            "iron_condor" in pos.strategy_id.lower()
+        )
+        return (exit_reason in {"TARGET", "PARTIAL_TP"}) or (
+            is_maker_strat and exit_reason not in {"STOP_LOSS", "TRAIL_SL", "LIQUIDATION"}
+        )
 
     def _close_shadow_position(self, position_id: str, exit_reason: str) -> Trade | None:
         """Close a virtual SHADOW position strictly inside shadow_desk.db."""
@@ -1518,7 +1638,7 @@ class CryptoDeskDaemon:
                 spec=spec,
                 book=book,
                 spot_price=spot_px,
-                is_maker=(exit_reason == "TARGET"),
+                is_maker=self._maker_exit(pos, exit_reason),
             )
             exit_ctx = self._collect_trade_context(
                 underlying=pos.underlying,
@@ -1532,8 +1652,331 @@ class CryptoDeskDaemon:
                 exit_context=exit_ctx,
             )
             if trade is not None:
+                self._staged_runner_state.pop(f"shadow:{position_id}", None)
                 self._shadow_cumulative_pnl += float(trade.net_pnl)
             return trade
+
+    def _check_cancel_only_block(self, sig: Signal, spec: ContractSpec, eval_ts: int) -> str | None:
+        if not (self._cancel_only and self._status_checked_ms > 0):
+            return None
+        if (eval_ts - self._status_checked_ms) > 300_000:
+            self._cancel_only = []
+            return None
+        restricted_set = {s.upper() for s in self._cancel_only}
+        if spec.trading_symbol.upper() in restricted_set or f"{sig.underlying.upper()}USD" in restricted_set:
+            return "EXCHANGE_CANCEL_ONLY"
+        return None
+
+    def _apply_signal_sizing_and_multipliers(
+        self,
+        sig: Signal,
+        spec: ContractSpec,
+        book: BookSnapshot | None,
+        *,
+        auto_size: bool,
+        is_shadow: bool,
+        trial: bool,
+        meta_score: MetaScore | None,
+    ) -> tuple[Signal, str | None]:
+        if auto_size:
+            sig = self._size_signal_for_capital(sig, spec, book=book, is_shadow=is_shadow, trial=trial)
+            if sig.qty < 1:
+                return sig, "PAPER_NO_AFFORDABLE_RISK_LOT"
+        if meta_score is not None and abs(meta_score.size_multiplier - 1.0) >= 1e-3:
+            scaled_qty = max(1, round(sig.qty * max(0.25, min(2.0, float(meta_score.size_multiplier)))))
+            scaled_qty = min(scaled_qty, int(sig.meta.get("lot_cap", scaled_qty)))
+            if scaled_qty != sig.qty:
+                sig = msgspec.structs.replace(sig, qty=scaled_qty)
+        return sig, None
+
+    def _apply_brain_and_regime_discounts(self, sig: Signal, *, trial: bool, eval_ts: int) -> tuple[Signal, Any, float]:
+        brain_plan = self.paper_brain.plan(sig.strategy_id)
+        if sig.instrument_type.upper() == "FUTURES" and brain_plan.factor < 1.0:
+            reduced_qty = max(1, round(sig.qty * brain_plan.factor))
+            if reduced_qty != sig.qty:
+                sig = msgspec.structs.replace(sig, qty=reduced_qty)
+        regime_factor = 1.0
+        if trial and eval_ts - self._research.get("as_of_ms", 0) < 180_000:
+            trend = self._regime_1h.get(sig.underlying, {}).get("trend")
+            regime_factor = next(
+                (r["factor"] for r in self._research.get("regimes", [])
+                 if r["strategy"] == sig.strategy_id and r["trend"] == trend),
+                1.0,
+            )
+            if regime_factor < brain_plan.factor:
+                sig = msgspec.structs.replace(sig, qty=max(1, round(sig.qty * regime_factor / brain_plan.factor)))
+        return sig, brain_plan, regime_factor
+
+    def _check_staged_entry_veto(self, sig: Signal, eval_ts: int) -> str | None:
+        if not self.settings.use_staged_trade_manager:
+            return None
+        u_bars = self.feature_bridge.closed_bars(sig.underlying, 900, as_of_ts_ms=eval_ts, limit=60)
+        htf_bars = list(self._candles_1h.get(sig.underlying.upper(), ()))
+        if len(u_bars) < 20:
+            u_bars = htf_bars
+        reg_snap = analyze_market_regime(u_bars, htf_bars=htf_bars if htf_bars else None)
+        if reg_snap is None:
+            return None
+        btc_bias = str((self._regime_1h.get("BTC") or {}).get("trend") or "NEUTRAL")
+        if btc_bias not in {"BULL", "BEAR"}:
+            btc_bias = "NEUTRAL"
+        fr_val = float((self._market_telemetry.get(sig.underlying.upper()) or {}).get("funding_rate") or 0.0)
+        setup = score_and_filter_entry_signal(
+            strategy_archetype(sig.strategy_id), sig.side, sig.underlying, reg_snap,
+            btc_bias=btc_bias, funding_rate=fr_val,
+        )
+        return setup.veto_reason if (not setup.approved and setup.veto_reason) else None
+
+    def _apply_smart_entry_filters(
+        self, sig: Signal, spec: ContractSpec, *, trial: bool, spread_bps: float | None, eval_ts: int
+    ) -> tuple[Signal, str, str | None]:
+        block_reason, soft_scale, soft_tag = self._check_strategy_filters(sig, spec, trial=trial)
+        if block_reason is not None:
+            self._record_gate_event(sig, allowed=False, reason=block_reason, spread_bps=spread_bps, eval_ts=eval_ts)
+            return sig, "", block_reason
+        veto_reason = self._check_staged_entry_veto(sig, eval_ts)
+        if veto_reason is not None:
+            self._record_gate_event(sig, allowed=False, reason=veto_reason, spread_bps=spread_bps, eval_ts=eval_ts)
+            return sig, "", veto_reason
+        if "PAPER_BTC_DIVERGENCE" in soft_tag and sig.qty < 4:
+            reason = "PAPER_PROBE_BELOW_ONE_LOT"
+            self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=spread_bps, eval_ts=eval_ts)
+            return sig, "", reason
+        return self._apply_soft_scale(sig, soft_scale, soft_tag), soft_tag, None
+
+    def _evaluate_opposite_futures_flip(
+        self, sig: Signal, *, spread_bps: float | None, eval_ts: int
+    ) -> tuple[list[Position], dict[str, Any], str | None]:
+        u = sig.underlying.upper()
+        new_dir = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
+        opp_open = [
+            p
+            for p in self.position_book.all_positions()
+            if p.instrument_type.upper() == "FUTURES"
+            and p.underlying.upper() == u
+            and (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() != new_dir
+        ]
+        if not opp_open:
+            return [], {}, None
+        if "BTC_OPPOSITION_TRIAL" in sig.meta.get("soft_gate", ""):
+            reason = "PAPER_PROBE_NO_FLIP"
+            self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=spread_bps, eval_ts=eval_ts)
+            return [], {}, reason
+        can_flip, flip_score, flip_reason, flip_meta = self._score_opposite_futures_flip(
+            sig, opp_open, spread_bps=spread_bps, eval_ts=eval_ts
+        )
+        if can_flip:
+            return opp_open, flip_meta, None
+        block_tag = (
+            f"FUT_OPPOSITE_DIR_BLOCKED:{flip_reason}({flip_score}/100)"
+            if flip_reason == "SCORE_BELOW_75"
+            else f"FUT_OPPOSITE_FLIP_GUARD:{flip_reason}"
+        )
+        self._record_gate_event(sig, allowed=False, reason=block_tag, spread_bps=spread_bps, eval_ts=eval_ts)
+        return [], {}, block_tag
+
+    def _route_budget_overflow_to_shadow(
+        self,
+        sig: Signal,
+        spec: ContractSpec,
+        book: BookSnapshot | None,
+        spread_bps: float | None,
+        eval_ts: int,
+        decision_reason: str,
+        meta_score: MetaScore | None,
+    ) -> None:
+        overflow_reasons = {
+            "MAX_CAPITAL_UTILIZATION",
+            "MAX_OPEN_RISK_CAP",
+            "MAX_OPEN_POSITIONS",
+            "DAILY_LOSS_LIMIT_BREACHED",
+        }
+        if decision_reason not in overflow_reasons and not decision_reason.startswith("DESK_HALTED:DAILY_LOSS_LIMIT"):
+            return
+        try:
+            self.shadow_store.execute(
+                "INSERT INTO events (topic, payload_json, ts_ms) VALUES (?, ?, ?)",
+                (
+                    "SHADOW_INSUFFICIENT_FUNDS",
+                    json.dumps(
+                        {
+                            "strategy_id": sig.strategy_id,
+                            "underlying": sig.underlying.upper(),
+                            "instrument_key": sig.instrument_key,
+                            "side": sig.side,
+                            "qty": sig.qty,
+                            "ref_price": sig.ref_price,
+                            "risk_reason": decision_reason,
+                            "rolling_capital": round(self.risk_gate.rolling_capital, 2),
+                            "usable_capital": round(self.risk_gate.usable_capital, 2),
+                            "ml_priority": meta_score.priority_score if meta_score else None,
+                        }
+                    ),
+                    eval_ts,
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Failed recording SHADOW_INSUFFICIENT_FUNDS event: %s", exc)
+        self._process_shadow_signal(
+            sig, spec, book, spread_bps, eval_ts, shadow_reason="SHADOW_INSUFFICIENT_FUNDS"
+        )
+
+    def _execute_opposite_flip_cuts(
+        self,
+        sig: Signal,
+        opp_to_cut: list[Position],
+        flip_meta: dict[str, Any],
+        spread_bps: float | None,
+        eval_ts: int,
+    ) -> str | None:
+        for opp_pos in opp_to_cut:
+            if self._close_position(opp_pos.position_id, "OPPOSITE_SIGNAL_FLIP") is None:
+                reason = "FUT_FLIP_CLOSE_FAILED"
+                self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=spread_bps, eval_ts=eval_ts)
+                return reason
+        self._last_flip_ts_by_underlying[sig.underlying.upper()] = eval_ts
+        try:
+            self.store.execute(
+                "INSERT INTO events (topic, payload_json, ts_ms) VALUES (?, ?, ?)",
+                (
+                    "opposite_flip",
+                    json.dumps(
+                        {
+                            "strategy_id": sig.strategy_id,
+                            "underlying": sig.underlying.upper(),
+                            "new_side": sig.side,
+                            "closed_count": len(opp_to_cut),
+                            **flip_meta,
+                        }
+                    ),
+                    eval_ts,
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Failed recording opposite_flip event: %s", exc)
+        if self.risk_gate.halted or self.risk_gate.check_daily_drawdown(self.position_book.all_positions()):
+            halt_tag = f"DESK_HALTED:{self.risk_gate.halt_reason or 'DAILY_LOSS_LIMIT'}"
+            self._record_gate_event(sig, allowed=False, reason=halt_tag, spread_bps=spread_bps, eval_ts=eval_ts)
+            return halt_tag
+        return None
+
+    def _record_post_open_hooks(
+        self,
+        pos: Position,
+        sig: Signal,
+        order: Any,
+        spec: ContractSpec,
+        *,
+        spread_bps: float | None,
+        eval_ts: int,
+        brain_plan: Any,
+        meta_score: MetaScore | None,
+        meta_features: dict[str, float] | None,
+        allow_mirror: bool,
+    ) -> None:
+        if pos.instrument_type.upper() == "FUTURES":
+            flow_snap = self._get_market_flow(pos.underlying).snapshot(eval_ts)
+            u_reg = self._regime_1h.get(pos.underlying.upper()) or {}
+            est_atr = float(u_reg.get("atr_pct") or 0.0) * pos.entry_price
+            brain_fc = self.paper_brain.forecast(
+                side=pos.side,
+                entry_price=pos.entry_price,
+                stop_price=float(pos.stop_price or pos.entry_price),
+                target_price=float(pos.target_price or pos.entry_price),
+                spread_bps=float(spread_bps or 0.0),
+                atr=est_atr,
+                flow=flow_snap,
+            )
+            self.paper_brain.record_entry(pos, plan=brain_plan, forecast=brain_fc, base_risk_inr=pos.initial_risk_inr)
+        if meta_score is not None and meta_features is not None:
+            hold_ms = (
+                pos.exit_plan.max_hold_min * 60_000
+                if (pos.exit_plan is not None and pos.exit_plan.max_hold_min is not None)
+                else 0
+            )
+            self.ml_meta_filter.enqueue_pending_trade(
+                trade_key=pos.position_id,
+                symbol=pos.underlying,
+                features=meta_features,
+                raw_prob=meta_score.raw_prob,
+                entry_ts_ms=pos.opened_ts_ms,
+                horizon_ts_ms=pos.opened_ts_ms + hold_ms,
+            )
+        if allow_mirror and not self.mirror.paused:
+            target_lev = (
+                max(1, round(1.0 / max(pos.initial_margin_pct, 0.01)))
+                if sig.instrument_type.upper() == "FUTURES" and pos.initial_margin_pct > 0.0
+                else None
+            )
+            self.mirror.mirror_order(
+                paper_ref_id=order.order_id,
+                product_id=spec.product_id if spec else 0,
+                instrument_key=sig.instrument_key,
+                underlying=sig.underlying,
+                instrument_type=sig.instrument_type,
+                strategy_id=sig.strategy_id,
+                side=order.side,
+                paper_qty=order.qty,
+                price=order.price,
+                paper_capital=self.risk_gate.rolling_capital,
+                target_leverage=target_lev,
+            )
+
+    def _open_verified_paper_position(
+        self,
+        sig: Signal,
+        spec: ContractSpec,
+        book: BookSnapshot | None,
+        *,
+        spread_bps: float | None,
+        eval_ts: int,
+        regime_factor: float,
+        trial: bool,
+        soft_tag: str,
+        brain_plan: Any,
+        meta_score: MetaScore | None,
+        meta_features: dict[str, float] | None,
+        allow_mirror: bool,
+    ) -> tuple[Position | None, str]:
+        spot_px = self._resolve_option_spot_price(sig.underlying, sig.instrument_type)
+        order = self.broker.execute_signal(sig, spec=spec, book=book, spot_price=spot_px, ts_ms=eval_ts)
+        entry_ctx = self._collect_trade_context(
+            underlying=sig.underlying,
+            instrument_key=sig.instrument_key,
+            instrument_type=sig.instrument_type,
+            spread_bps=spread_bps,
+            signal_reason=str(sig.meta.get("reason") or ""),
+        )
+        entry_ctx.update(
+            regime_factor=regime_factor, paper_allocation_trial=trial, sizing_cap_lots=sig.meta.get("lot_cap"),
+            ledger="PAPER", archetype=strategy_archetype(sig.strategy_id), signal_id=sig.signal_id,
+            signal_ts_ms=sig.ts_ms, signal_age_ms=eval_ts - sig.ts_ms, ref_price=sig.ref_price,
+            fill_price=order.price, fill_qty=order.qty, fill_charges=order.charges,
+            fill_slippage_bps=order.slippage_bps,
+        )
+        if meta_score is not None:
+            entry_ctx.update(
+                ml_priority_score=meta_score.priority_score,
+                ml_conformal_lb=meta_score.conformal_lower_bound,
+                ml_chronos_rr=meta_score.chronos_rr,
+                ml_size_mult=meta_score.size_multiplier,
+            )
+        if soft_tag:
+            entry_ctx["soft_gate"] = soft_tag
+        try:
+            pos = self.position_book.open_position(
+                sig, order, spec=spec, entry_context=entry_ctx, idempotency_key=self._signal_idempotency_key(sig)
+            )
+        except sqlite3.IntegrityError:
+            return None, "DUPLICATE_IDEMPOTENCY_GUARD"
+        self._last_entry_candle_ts[("PAPER", sig.strategy_id)] = sig.ts_ms
+        sig_dir = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
+        self._last_entry_key_ts[("PAPER", sig.strategy_id, sig.instrument_key, sig_dir)] = eval_ts
+        self._record_post_open_hooks(
+            pos, sig, order, spec, spread_bps=spread_bps, eval_ts=eval_ts, brain_plan=brain_plan,
+            meta_score=meta_score, meta_features=meta_features, allow_mirror=allow_mirror,
+        )
+        return pos, "OK"
 
     def _process_signal(
         self,
@@ -1546,340 +1989,126 @@ class CryptoDeskDaemon:
         meta_features: dict[str, float] | None = None,
     ) -> tuple[Position | None, str]:
         with self._trade_lock:
+            rec = self.plugin_manager.records().get(sig.strategy_id)
+            is_shadow = bool(apply_smart_filters and rec is not None and rec.manifest.lifecycle_state == "SHADOW")
             spec = self.resolver.get_spec(sig.instrument_key)
             eval_ts = now_ms()
             if spec is None or float(spec.contract_value) <= 0.0:
-                reason = "MISSING_CONTRACT_SPEC"
-                self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=None, eval_ts=eval_ts)
-                return None, reason
-            if self._cancel_only and self._status_checked_ms > 0:
-                if (eval_ts - self._status_checked_ms) > 300_000:
-                    self._cancel_only = []
-                else:
-                    restricted_set = {s.upper() for s in self._cancel_only}
-                    sym_upper = spec.trading_symbol.upper()
-                    perp_upper = f"{sig.underlying.upper()}USD"
-                    if sym_upper in restricted_set or perp_upper in restricted_set:
-                        reason = "EXCHANGE_CANCEL_ONLY"
-                        self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=None, eval_ts=eval_ts)
-                        return None, reason
-            book = self._books.get(sig.instrument_key)
-            book_fresh = book is not None and (book.ts_ms <= 0 or (eval_ts - book.ts_ms) <= 15_000)
-            rec = self.plugin_manager.records().get(sig.strategy_id)
-            is_shadow = bool(
-                apply_smart_filters and rec is not None and rec.manifest.lifecycle_state == "SHADOW"
-            )
-            trial = (self.settings.paper_allocation_trial and not allow_mirror and not is_shadow
-                     and auto_size and apply_smart_filters and sig.instrument_type.upper() == "FUTURES")
-            if auto_size:
-                sig = self._size_signal_for_capital(
-                    sig, spec, book=book if book_fresh else None, is_shadow=is_shadow, trial=trial
+                self._record_gate_event(
+                    sig, allowed=False, reason="MISSING_CONTRACT_SPEC", spread_bps=None,
+                    eval_ts=eval_ts, shadow=is_shadow,
                 )
-                if sig.qty < 1:
-                    reason = "PAPER_NO_AFFORDABLE_RISK_LOT"
-                    self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=None, eval_ts=eval_ts)
-                    return None, reason
-            if meta_score is not None and abs(meta_score.size_multiplier - 1.0) >= 1e-3:
-                scaled_qty = max(1, round(sig.qty * max(0.25, min(2.0, float(meta_score.size_multiplier)))))
-                scaled_qty = min(scaled_qty, int(sig.meta.get("lot_cap", scaled_qty)))
-                if scaled_qty != sig.qty:
-                    sig = msgspec.structs.replace(sig, qty=scaled_qty)
-            spread_bps = self._live_spread_bps(book, self._last_ticks.get(sig.instrument_key), eval_ts=eval_ts)
+                return None, "MISSING_CONTRACT_SPEC"
+            cancel_block = self._check_cancel_only_block(sig, spec, eval_ts)
+            if cancel_block is not None:
+                self._record_gate_event(
+                    sig, allowed=False, reason=cancel_block, spread_bps=None, eval_ts=eval_ts, shadow=is_shadow
+                )
+                return None, cancel_block
 
+            book = self._books.get(sig.instrument_key)
+            fresh_book = book if (book is not None and (book.ts_ms <= 0 or (eval_ts - book.ts_ms) <= 15_000)) else None
+            trial = bool(
+                self.settings.paper_allocation_trial and not allow_mirror and not is_shadow
+                and auto_size and apply_smart_filters and sig.instrument_type.upper() == "FUTURES"
+            )
+            sig, size_err = self._apply_signal_sizing_and_multipliers(
+                sig, spec, fresh_book, auto_size=auto_size, is_shadow=is_shadow, trial=trial, meta_score=meta_score
+            )
+            if size_err is not None:
+                self._record_gate_event(
+                    sig, allowed=False, reason=size_err, spread_bps=None, eval_ts=eval_ts, shadow=is_shadow
+                )
+                return None, size_err
+            spread_bps = self._live_spread_bps(book, self._last_ticks.get(sig.instrument_key), eval_ts=eval_ts)
             if is_shadow:
-                pos, reason = self._process_shadow_signal(sig, spec, book if book_fresh else None, spread_bps, eval_ts)
+                pos, reason = self._process_shadow_signal(sig, spec, fresh_book, spread_bps, eval_ts)
                 self._record_gate_event(
                     sig, allowed=pos is not None, reason=reason, spread_bps=spread_bps, eval_ts=eval_ts, shadow=True
                 )
                 return pos, reason
 
-            brain_plan = self.paper_brain.plan(sig.strategy_id)
-            if sig.instrument_type.upper() == "FUTURES" and brain_plan.factor < 1.0:
-                reduced_qty = max(1, round(sig.qty * brain_plan.factor))
-                if reduced_qty != sig.qty:
-                    sig = msgspec.structs.replace(sig, qty=reduced_qty)
-
-            regime_factor = 1.0
-            if trial and eval_ts - self._research.get("as_of_ms", 0) < 180_000:
-                trend = self._regime_1h.get(sig.underlying, {}).get("trend")
-                regime_factor = next((r["factor"] for r in self._research.get("regimes", [])
-                                      if r["strategy"] == sig.strategy_id and r["trend"] == trend), 1.0)
-                # Use the stronger reduction without compounding the brain's existing discount.
-                if regime_factor < brain_plan.factor:
-                    sig = msgspec.structs.replace(sig, qty=max(1, round(sig.qty * regime_factor / brain_plan.factor)))
-
+            sig, brain_plan, regime_factor = self._apply_brain_and_regime_discounts(sig, trial=trial, eval_ts=eval_ts)
             soft_tag = ""
             if apply_smart_filters:
-                block_reason, soft_scale, soft_tag = self._check_strategy_filters(sig, spec, trial=trial)
-                if block_reason is not None:
-                    self._record_gate_event(
-                        sig, allowed=False, reason=block_reason, spread_bps=spread_bps, eval_ts=eval_ts
-                    )
-                    return None, block_reason
-                if self.settings.use_staged_trade_manager:
-                    u_bars = self.feature_bridge.closed_bars(sig.underlying, 900, as_of_ts_ms=eval_ts, limit=60)
-                    htf_bars = list(self._candles_1h.get(sig.underlying.upper(), ()))
-                    if len(u_bars) < 20:
-                        u_bars = htf_bars
-                    reg_snap = analyze_market_regime(u_bars, htf_bars=htf_bars if htf_bars else None)
-                    if reg_snap is not None:
-                        btc_bias = str((self._regime_1h.get("BTC") or {}).get("trend") or "NEUTRAL")
-                        if btc_bias not in {"BULL", "BEAR"}:
-                            btc_bias = "NEUTRAL"
-                        mkt_u = self._market_telemetry.get(sig.underlying.upper()) or {}
-                        fr_val = float(mkt_u.get("funding_rate") or 0.0)
-                        arch = strategy_archetype(sig.strategy_id)
-                        setup = score_and_filter_entry_signal(
-                            arch,
-                            sig.side,
-                            sig.underlying,
-                            reg_snap,
-                            btc_bias=btc_bias,
-                            funding_rate=fr_val,
-                        )
-                        if not setup.approved and setup.veto_reason:
-                            self._record_gate_event(
-                                sig,
-                                allowed=False,
-                                reason=setup.veto_reason,
-                                spread_bps=spread_bps,
-                                eval_ts=eval_ts,
-                            )
-                            return None, setup.veto_reason
-                if "PAPER_BTC_DIVERGENCE" in soft_tag and sig.qty < 4:
-                    reason = "PAPER_PROBE_BELOW_ONE_LOT"
-                    self._record_gate_event(sig, allowed=False, reason=reason, spread_bps=spread_bps, eval_ts=eval_ts)
-                    return None, reason
-                sig = self._apply_soft_scale(sig, soft_scale, soft_tag)
+                sig, soft_tag, filter_err = self._apply_smart_entry_filters(
+                    sig, spec, trial=trial, spread_bps=spread_bps, eval_ts=eval_ts
+                )
+                if filter_err is not None:
+                    if trial and filter_err.startswith(("BTC_TREND_ALIGN_", "REGIME_VETO_FREIGHT_TRAIN:")):
+                        self._route_shadow_trial(sig, filter_err, eval_ts)
+                    return None, filter_err
 
-            # Futures opposing-direction guard + institutional conviction-flip engine
-            opp_to_cut: list[Position] = []
-            flip_meta: dict[str, Any] = {}
+            opp_to_cut, flip_meta = [], {}
             if apply_smart_filters and sig.instrument_type.upper() == "FUTURES":
-                u = sig.underlying.upper()
-                new_dir = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
-                opp_open = [
-                    p
-                    for p in self.position_book.all_positions()
-                    if p.instrument_type.upper() == "FUTURES"
-                    and p.underlying.upper() == u
-                    and (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() != new_dir
-                ]
-                if opp_open:
-                    can_flip, flip_score, flip_reason, flip_meta = self._score_opposite_futures_flip(
-                        sig, opp_open, spread_bps=spread_bps, eval_ts=eval_ts
-                    )
-                    if not can_flip:
-                        block_tag = (
-                            f"FUT_OPPOSITE_DIR_BLOCKED:{flip_reason}({flip_score}/100)"
-                            if flip_reason == "SCORE_BELOW_75"
-                            else f"FUT_OPPOSITE_FLIP_GUARD:{flip_reason}"
-                        )
-                        self._record_gate_event(
-                            sig, allowed=False, reason=block_tag, spread_bps=spread_bps, eval_ts=eval_ts
-                        )
-                        return None, block_tag
-                    opp_to_cut = opp_open
-
-            last_feed_ts = max(self.feed.last_data_ts_ms, self._last_data_ts_ms) or None
-            opp_ids = {p.position_id for p in opp_to_cut}
-            remaining_positions = [p for p in self.position_book.all_positions() if p.position_id not in opp_ids]
-            live_feed_mode = self._compute_feed_mode(eval_ts)
-            require_live_spread = bool(apply_smart_filters and live_feed_mode in {"ws", "rest_fallback"})
-            top_book_qty: int | None = None
-            if book_fresh and book is not None and book.bid_qtys and book.ask_qtys:
-                top_book_qty = int(min(book.bid_qtys[0], book.ask_qtys[0]))
-            decision = self.risk_gate.evaluate(
-                sig,
-                open_positions=remaining_positions,
-                contract_value=float(spec.contract_value),
-                initial_margin_pct=spec.initial_margin_pct,
-                maintenance_margin_pct=spec.maintenance_margin_pct,
-                last_feed_ts_ms=last_feed_ts,
-                now_ts_ms=eval_ts,
-                spread_bps=spread_bps,
-                require_spread=require_live_spread,
-                top_book_qty=top_book_qty,
-                require_depth=require_live_spread,
+                opp_to_cut, flip_meta, flip_err = self._evaluate_opposite_futures_flip(
+                    sig, spread_bps=spread_bps, eval_ts=eval_ts
+                )
+                if flip_err is not None:
+                    return None, flip_err
+            gate_err = self._run_risk_gate_and_flips(
+                sig, spec, book=book, fresh_book=fresh_book, opp_to_cut=opp_to_cut, flip_meta=flip_meta,
+                apply_smart_filters=apply_smart_filters, spread_bps=spread_bps, soft_tag=soft_tag,
+                eval_ts=eval_ts, meta_score=meta_score,
             )
-            self._record_gate_event(
-                sig,
-                allowed=decision.allowed,
-                reason=(soft_tag or "OK") if decision.allowed else decision.reason,
-                spread_bps=spread_bps,
-                eval_ts=eval_ts,
+            if gate_err is not None:
+                return None, gate_err
+            return self._open_verified_paper_position(
+                sig, spec, book, spread_bps=spread_bps, eval_ts=eval_ts, regime_factor=regime_factor,
+                trial=trial, soft_tag=soft_tag, brain_plan=brain_plan, meta_score=meta_score,
+                meta_features=meta_features, allow_mirror=allow_mirror,
             )
-            if not decision.allowed:
-                if decision.reason in {
-                    "MAX_CAPITAL_UTILIZATION",
-                    "MAX_OPEN_RISK_CAP",
-                    "MAX_OPEN_POSITIONS",
-                    "DAILY_LOSS_LIMIT_BREACHED",
-                } or decision.reason.startswith("DESK_HALTED:DAILY_LOSS_LIMIT"):
-                    try:
-                        self.shadow_store.execute(
-                            "INSERT INTO events (topic, payload_json, ts_ms) VALUES (?, ?, ?)",
-                            (
-                                "SHADOW_INSUFFICIENT_FUNDS",
-                                json.dumps(
-                                    {
-                                        "strategy_id": sig.strategy_id,
-                                        "underlying": sig.underlying.upper(),
-                                        "instrument_key": sig.instrument_key,
-                                        "side": sig.side,
-                                        "qty": sig.qty,
-                                        "ref_price": sig.ref_price,
-                                        "risk_reason": decision.reason,
-                                        "rolling_capital": round(self.risk_gate.rolling_capital, 2),
-                                        "usable_capital": round(self.risk_gate.usable_capital, 2),
-                                        "ml_priority": meta_score.priority_score if meta_score else None,
-                                    }
-                                ),
-                                eval_ts,
-                            ),
-                        )
-                    except Exception:
-                        pass
-                    self._process_shadow_signal(
-                        sig,
-                        spec,
-                        book,
-                        spread_bps,
-                        eval_ts,
-                        shadow_reason="SHADOW_INSUFFICIENT_FUNDS",
-                    )
-                return None, decision.reason
 
-            if opp_to_cut:
-                for opp_pos in opp_to_cut:
-                    if self._close_position(opp_pos.position_id, "OPPOSITE_SIGNAL_FLIP") is None:
-                        reason = "FUT_FLIP_CLOSE_FAILED"
-                        self._record_gate_event(
-                            sig, allowed=False, reason=reason, spread_bps=spread_bps, eval_ts=eval_ts
-                        )
-                        return None, reason
-                self._last_flip_ts_by_underlying[sig.underlying.upper()] = eval_ts
-                try:
-                    self.store.execute(
-                        "INSERT INTO events (topic, payload_json, ts_ms) VALUES (?, ?, ?)",
-                        (
-                            "opposite_flip",
-                            json.dumps(
-                                {
-                                    "strategy_id": sig.strategy_id,
-                                    "underlying": sig.underlying.upper(),
-                                    "new_side": sig.side,
-                                    "closed_count": len(opp_to_cut),
-                                    **flip_meta,
-                                }
-                            ),
-                            eval_ts,
-                        ),
-                    )
-                except Exception:
-                    pass
-                if self.risk_gate.halted or self.risk_gate.check_daily_drawdown(self.position_book.all_positions()):
-                    halt_tag = f"DESK_HALTED:{self.risk_gate.halt_reason or 'DAILY_LOSS_LIMIT'}"
-                    self._record_gate_event(
-                        sig, allowed=False, reason=halt_tag, spread_bps=spread_bps, eval_ts=eval_ts
-                    )
-                    return None, halt_tag
-
-            spot_px = None
-            if sig.instrument_type == "OPTIONS":
-                perp_spec = self.resolver.resolve_perpetual(sig.underlying)
-                perp_tick = self._last_ticks.get(perp_spec.instrument_key)
-                if perp_tick:
-                    spot_px = perp_tick.spot_price or perp_tick.mark_price or perp_tick.ltp
-
-            order = self.broker.execute_signal(sig, spec=spec, book=book, spot_price=spot_px, ts_ms=eval_ts)
-            entry_ctx = self._collect_trade_context(
-                underlying=sig.underlying,
-                instrument_key=sig.instrument_key,
-                instrument_type=sig.instrument_type,
-                spread_bps=spread_bps,
-                signal_reason=str(sig.meta.get("reason") or ""),
-            )
-            entry_ctx.update(
-                regime_factor=regime_factor, paper_allocation_trial=trial, sizing_cap_lots=sig.meta.get("lot_cap"),
-                ledger="PAPER", archetype=strategy_archetype(sig.strategy_id), signal_id=sig.signal_id,
-                signal_ts_ms=sig.ts_ms, signal_age_ms=eval_ts - sig.ts_ms, ref_price=sig.ref_price,
-                fill_price=order.price, fill_qty=order.qty, fill_charges=order.charges,
-                fill_slippage_bps=order.slippage_bps,
-            )
-            if meta_score is not None:
-                entry_ctx["ml_priority_score"] = meta_score.priority_score
-                entry_ctx["ml_conformal_lb"] = meta_score.conformal_lower_bound
-                entry_ctx["ml_chronos_rr"] = meta_score.chronos_rr
-                entry_ctx["ml_size_mult"] = meta_score.size_multiplier
-            if soft_tag:
-                entry_ctx["soft_gate"] = soft_tag
-            try:
-                pos = self.position_book.open_position(
-                    sig,
-                    order,
-                    spec=spec,
-                    entry_context=entry_ctx,
-                    idempotency_key=self._signal_idempotency_key(sig),
-                )
-            except sqlite3.IntegrityError:
-                return None, "DUPLICATE_IDEMPOTENCY_GUARD"
-            self._last_entry_candle_ts[("PAPER", sig.strategy_id)] = sig.ts_ms
-            sig_dir = (sig.direction or ("BULL" if sig.side.upper() == "BUY" else "BEAR")).upper()
-            self._last_entry_key_ts[(sig.strategy_id, sig.instrument_key, sig_dir)] = eval_ts
-            if pos.instrument_type.upper() == "FUTURES":
-                flow_snap = self._get_market_flow(pos.underlying).snapshot(eval_ts)
-                u_reg = self._regime_1h.get(pos.underlying.upper()) or {}
-                est_atr = float(u_reg.get("atr_pct") or 0.0) * pos.entry_price
-                brain_fc = self.paper_brain.forecast(
-                    side=pos.side,
-                    entry_price=pos.entry_price,
-                    stop_price=float(pos.stop_price or pos.entry_price),
-                    target_price=float(pos.target_price or pos.entry_price),
-                    spread_bps=float(spread_bps or 0.0),
-                    atr=est_atr,
-                    flow=flow_snap,
-                )
-                self.paper_brain.record_entry(
-                    pos,
-                    plan=brain_plan,
-                    forecast=brain_fc,
-                    base_risk_inr=pos.initial_risk_inr,
-                )
-            if meta_score is not None and meta_features is not None:
-                hold_ms = (
-                    pos.exit_plan.max_hold_min * 60_000
-                    if (pos.exit_plan is not None and pos.exit_plan.max_hold_min is not None)
-                    else 0
-                )
-                self.ml_meta_filter.enqueue_pending_trade(
-                    trade_key=pos.position_id,
-                    symbol=pos.underlying,
-                    features=meta_features,
-                    raw_prob=meta_score.raw_prob,
-                    entry_ts_ms=pos.opened_ts_ms,
-                    horizon_ts_ms=pos.opened_ts_ms + hold_ms,
-                )
-            if allow_mirror and not self.mirror.paused:
-                target_lev = (
-                    max(1, round(1.0 / max(pos.initial_margin_pct, 0.01)))
-                    if sig.instrument_type.upper() == "FUTURES" and pos.initial_margin_pct > 0.0
-                    else None
-                )
-                self.mirror.mirror_order(
-                    paper_ref_id=order.order_id,
-                    product_id=spec.product_id if spec else 0,
-                    instrument_key=sig.instrument_key,
-                    underlying=sig.underlying,
-                    instrument_type=sig.instrument_type,
-                    strategy_id=sig.strategy_id,
-                    side=order.side,
-                    paper_qty=order.qty,
-                    price=order.price,
-                    paper_capital=self.risk_gate.rolling_capital,
-                    target_leverage=target_lev,
-                )
-            return pos, "OK"
+    def _run_risk_gate_and_flips(
+        self,
+        sig: Signal,
+        spec: ContractSpec,
+        *,
+        book: BookSnapshot | None,
+        fresh_book: BookSnapshot | None,
+        opp_to_cut: list[Position],
+        flip_meta: dict[str, Any],
+        apply_smart_filters: bool,
+        spread_bps: float | None,
+        soft_tag: str,
+        eval_ts: int,
+        meta_score: MetaScore | None,
+    ) -> str | None:
+        opp_ids = {p.position_id for p in opp_to_cut}
+        remaining_positions = [p for p in self.position_book.all_positions() if p.position_id not in opp_ids]
+        live_mode = self._compute_feed_mode(eval_ts)
+        require_live_spread = bool(apply_smart_filters and live_mode in {"ws", "rest_fallback"})
+        top_book_qty = (
+            int(min(fresh_book.bid_qtys[0], fresh_book.ask_qtys[0]))
+            if (fresh_book is not None and fresh_book.bid_qtys and fresh_book.ask_qtys)
+            else None
+        )
+        decision = self.risk_gate.evaluate(
+            sig,
+            open_positions=remaining_positions,
+            contract_value=float(spec.contract_value),
+            initial_margin_pct=spec.initial_margin_pct,
+            maintenance_margin_pct=spec.maintenance_margin_pct,
+            last_feed_ts_ms=max(self.feed.last_data_ts_ms, self._last_data_ts_ms) or None,
+            now_ts_ms=eval_ts,
+            spread_bps=spread_bps,
+            require_spread=require_live_spread,
+            top_book_qty=top_book_qty,
+            require_depth=require_live_spread,
+        )
+        self._record_gate_event(
+            sig,
+            allowed=decision.allowed,
+            reason=(soft_tag or "OK") if decision.allowed else decision.reason,
+            spread_bps=spread_bps,
+            eval_ts=eval_ts,
+        )
+        if not decision.allowed:
+            self._route_budget_overflow_to_shadow(sig, spec, book, spread_bps, eval_ts, decision.reason, meta_score)
+            return decision.reason
+        if opp_to_cut:
+            return self._execute_opposite_flip_cuts(sig, opp_to_cut, flip_meta, spread_bps, eval_ts)
+        return None
 
     def _fallback_spec_for_position(self, pos: Position) -> ContractSpec:
         u = pos.underlying.upper()
@@ -1918,12 +2147,6 @@ class CryptoDeskDaemon:
                 perp_tick = self._last_ticks.get(perp_spec.instrument_key)
                 if perp_tick:
                     spot_px = perp_tick.spot_price or perp_tick.mark_price or perp_tick.ltp
-            is_maker_strat = "MAKER" in (pos.entry_context_json or "").upper() or (
-                "iron_condor" in pos.strategy_id.lower()
-            )
-            use_maker_exit = (exit_reason in {"TARGET", "PARTIAL_TP"}) or (
-                is_maker_strat and exit_reason not in {"STOP_LOSS", "TRAIL_SL", "LIQUIDATION"}
-            )
             exit_ord = self.broker.execute_exit(
                 instrument_key=pos.instrument_key,
                 side=pos.side,
@@ -1933,7 +2156,7 @@ class CryptoDeskDaemon:
                 spec=spec,
                 book=book,
                 spot_price=spot_px,
-                is_maker=use_maker_exit,
+                is_maker=self._maker_exit(pos, exit_reason),
             )
             exit_ctx = self._collect_trade_context(
                 underlying=pos.underlying,
@@ -2016,11 +2239,13 @@ class CryptoDeskDaemon:
         self._brain_refresh_task = loop.create_task(_run_refresh())
 
     def _partial_close_position(
-        self, position_id: str, exit_reason: str = "PARTIAL_TP", *, requested_qty: int = 0
+        self, position_id: str, exit_reason: str = "PARTIAL_TP", *, requested_qty: int = 0, shadow: bool = False
     ) -> Trade | None:
         with self._trade_lock:
-            self.risk_gate.sync_utc_day(utc_day_iso())
-            pos = next((p for p in self.position_book.all_positions() if p.position_id == position_id), None)
+            active = self.shadow_book if shadow else self.position_book
+            if not shadow:
+                self.risk_gate.sync_utc_day(utc_day_iso())
+            pos = next((p for p in active.all_positions() if p.position_id == position_id), None)
             if pos is None or pos.partial_taken or pos.qty < 2:
                 return None
             frac = (
@@ -2055,12 +2280,15 @@ class CryptoDeskDaemon:
                 instrument_key=pos.instrument_key,
                 instrument_type=pos.instrument_type,
             )
-            trade = self.position_book.partial_close_position(
+            trade = active.partial_close_position(
                 position_id,
                 exit_ord,
                 exit_reason,
                 exit_context=exit_ctx,
             )
+            if trade is not None and shadow:
+                self._shadow_cumulative_pnl += float(trade.net_pnl)
+                return trade
             if trade is not None:
                 self.risk_gate.record_realized_pnl(trade.net_pnl)
                 if pos.instrument_type.upper() == "FUTURES":
@@ -2095,6 +2323,155 @@ class CryptoDeskDaemon:
     def flatten_all(self, reason: str = "MANUAL_FLATTEN") -> int:
         return self.flatten_all_detailed(reason)["closed"]
 
+    def _partition_pending_signals(
+        self,
+        queued: list[Signal],
+        *,
+        live_book: BookSnapshot,
+        exec_ts_ms: int,
+        recs: dict[str, Any],
+    ) -> tuple[list[Signal], list[Signal], list[tuple[Position | None, str]]]:
+        active_keys = set(self._symbol_to_key.values()) if self._symbol_to_key else None
+        ready: list[Signal] = []
+        still_waiting: list[Signal] = []
+        results: list[tuple[Position | None, str]] = []
+        for sig in queued:
+            if (
+                active_keys is not None
+                and sig.instrument_type.upper() == "OPTIONS"
+                and sig.instrument_key not in active_keys
+            ):
+                self._record_gate_event(
+                    sig, allowed=False, reason="PENDING_OPTION_ROLLED", spread_bps=None, eval_ts=exec_ts_ms
+                )
+                results.append((None, "PENDING_OPTION_ROLLED"))
+                continue
+            rec = recs.get(sig.strategy_id)
+            tf_sec = int(rec.manifest.timeframes_sec[0]) if (rec and rec.manifest.timeframes_sec) else 900
+            ttl_ms = max(60_000, min(tf_sec * 1000, 900_000))
+            if sig.ts_ms > 0 and (exec_ts_ms - sig.ts_ms) > ttl_ms:
+                self._record_gate_event(
+                    sig, allowed=False, reason="PENDING_SIGNAL_EXPIRED", spread_bps=None, eval_ts=exec_ts_ms,
+                    shadow=bool(rec and rec.manifest.lifecycle_state == "SHADOW"),
+                )
+                results.append((None, "PENDING_SIGNAL_EXPIRED"))
+                continue
+            if exec_ts_ms > sig.ts_ms and (live_book.ts_ms <= 0 or live_book.ts_ms > sig.ts_ms):
+                ready.append(sig)
+            else:
+                still_waiting.append(sig)
+        return ready, still_waiting, results
+
+    def _score_ready_pending_signals(
+        self,
+        ready: list[Signal],
+        *,
+        exec_ts_ms: int,
+        spread_bps: float | None,
+        top_book_qty: int | None,
+        results: list[tuple[Position | None, str]],
+    ) -> list[tuple[tuple[Signal, dict[str, float]], MetaScore]]:
+        scored: list[tuple[tuple[Signal, dict[str, float]], MetaScore]] = []
+        for sig in ready:
+            try:
+                flow_snap = self._get_market_flow(sig.underlying).snapshot(exec_ts_ms)
+                base_feats = self.feature_bridge.extract_features(
+                    sig.underlying,
+                    side=sig.side,
+                    as_of_ts_ms=exec_ts_ms,
+                    spread_bps=spread_bps,
+                    top_book_qty=top_book_qty,
+                    flow_snapshot=flow_snap,
+                )
+                bars_by_tf = {
+                    tf: self.feature_bridge.closed_bars(sig.underlying, tf, as_of_ts_ms=exec_ts_ms, limit=96)
+                    for tf in (3600, 14400, 86400)
+                }
+                m_score, enriched_feats = self.ml_meta_filter.score_signal(
+                    symbol=sig.underlying,
+                    side=sig.side,
+                    base_features=base_feats,
+                    as_of_ts_ms=exec_ts_ms,
+                    bars_by_tf=bars_by_tf,
+                )
+                self._last_meta_by_strategy[sig.strategy_id] = {
+                    "priority_score": m_score.priority_score,
+                    "conformal_lb": m_score.conformal_lower_bound,
+                    "vetoed": m_score.vetoed,
+                    "veto_reason": m_score.veto_reason,
+                    "ts_ms": exec_ts_ms,
+                }
+                try:
+                    cm_feats = dict(enriched_feats)
+                    cm_feats.setdefault(
+                        "btc_1h_gap",
+                        float((self._regime_1h.get("BTC") or {}).get("ema_gap_pct") or 0.0),
+                    )
+                    record = self.plugin_manager.records().get(sig.strategy_id)
+                    self.checkmate_ml_shadow.observe(
+                        book=record.manifest.lifecycle_state if record else "UNKNOWN",
+                        strategy_id=sig.strategy_id,
+                        underlying=sig.underlying,
+                        side=sig.side,
+                        direction=sig.direction,
+                        features=cm_feats,
+                        ts_ms=exec_ts_ms,
+                    )
+                except Exception as exc:
+                    logger.debug("CHECKMATE_ML_V6 shadow observe skipped: %s", exc)
+                scored.append(((sig, enriched_feats), m_score))
+            except Exception as exc:
+                logger.exception("Pending signal ML scoring failed for %s", sig.strategy_id)
+                results.append((None, f"ML_SCORE_ERROR:{type(exc).__name__}"))
+        return scored
+
+    def _arbitrate_viable_entries(
+        self,
+        viable_entries: list[tuple[Signal, dict[str, float], MetaScore]],
+        *,
+        recs: dict[str, Any],
+        shadow_ids: set[str],
+        exec_ts_ms: int,
+        spread_bps: float | None,
+        results: list[tuple[Position | None, str]],
+    ) -> list[tuple[Signal, dict[str, float], MetaScore]]:
+        shadow_entries = [e for e in viable_entries if e[0].strategy_id in shadow_ids]
+        paper_entries = [e for e in viable_entries if e[0].strategy_id not in shadow_ids]
+        arch_map = {sid: strategy_archetype(sid) for sid in recs}
+        arb_cands = []
+        for idx, (sig, enriched_feats, m_score) in enumerate(paper_entries):
+            r = recs.get(sig.strategy_id)
+            tf_sec = int(r.manifest.timeframes_sec[0]) if (r and r.manifest.timeframes_sec) else 900
+            arb_cands.append(
+                ArbitrationCandidate(
+                    strategy_id=sig.strategy_id,
+                    underlying=sig.underlying,
+                    instrument_type=sig.instrument_type,
+                    archetype=strategy_archetype(sig.strategy_id),
+                    side=sig.side,
+                    confidence=max(0.05, min(0.99, float(m_score.priority_score) / 100.0)),
+                    timeframe_sec=tf_sec,
+                    payload=(idx, sig, enriched_feats, m_score),
+                )
+            )
+        arb_res = arbitrate_bar_candidates(
+            arb_cands,
+            open_positions=self.position_book.all_positions(),
+            archetype_by_strategy=arch_map,
+            recent_exits_by_underlying=self._recent_exits_by_underlying,
+            now_ms=exec_ts_ms,
+            defer_futures_flip=self.settings.paper_allocation_trial,
+        )
+        for rej in arb_res.rejected:
+            _, rej_sig, _, _ = rej.candidate.payload
+            self._record_gate_event(
+                rej_sig, allowed=False, reason=rej.reason, spread_bps=spread_bps, eval_ts=exec_ts_ms
+            )
+            if self.settings.paper_allocation_trial and rej.reason.startswith("ARBITRATED_OUT_BY:"):
+                self._route_shadow_trial(rej_sig, rej.reason, exec_ts_ms)
+            results.append((None, rej.reason))
+        return [c.payload[1:] for c in arb_res.approved] + shadow_entries
+
     def _flush_pending_signals(
         self,
         instrument_key: str,
@@ -2105,11 +2482,10 @@ class CryptoDeskDaemon:
         """Execute queued signals strictly on next-tick ob_l2 bid/ask sorted by ML 0-100 priority."""
         with self._trade_lock:
             queued = self._pending_signals.get(instrument_key)
-            if not queued:
-                return []
             live_book = book or self._books.get(instrument_key)
             if (
-                live_book is None
+                not queued
+                or live_book is None
                 or not live_book.bid_prices
                 or not live_book.ask_prices
                 or live_book.ask_prices[0] <= live_book.bid_prices[0]
@@ -2118,34 +2494,9 @@ class CryptoDeskDaemon:
                 return []
 
             recs = self.plugin_manager.records()
-            active_keys = set(self._symbol_to_key.values()) if self._symbol_to_key else None
-            ready: list[Signal] = []
-            still_waiting: list[Signal] = []
-            results: list[tuple[Position | None, str]] = []
-            for sig in queued:
-                if (
-                    active_keys is not None
-                    and sig.instrument_type.upper() == "OPTIONS"
-                    and sig.instrument_key not in active_keys
-                ):
-                    self._record_gate_event(
-                        sig, allowed=False, reason="PENDING_OPTION_ROLLED", spread_bps=None, eval_ts=exec_ts_ms
-                    )
-                    results.append((None, "PENDING_OPTION_ROLLED"))
-                    continue
-                rec = recs.get(sig.strategy_id)
-                tf_sec = int(rec.manifest.timeframes_sec[0]) if (rec and rec.manifest.timeframes_sec) else 900
-                ttl_ms = max(60_000, min(tf_sec * 1000, 900_000))
-                if sig.ts_ms > 0 and (exec_ts_ms - sig.ts_ms) > ttl_ms:
-                    self._record_gate_event(
-                        sig, allowed=False, reason="PENDING_SIGNAL_EXPIRED", spread_bps=None, eval_ts=exec_ts_ms
-                    )
-                    results.append((None, "PENDING_SIGNAL_EXPIRED"))
-                    continue
-                if exec_ts_ms > sig.ts_ms and (live_book.ts_ms <= 0 or live_book.ts_ms > sig.ts_ms):
-                    ready.append(sig)
-                else:
-                    still_waiting.append(sig)
+            ready, still_waiting, results = self._partition_pending_signals(
+                queued, live_book=live_book, exec_ts_ms=exec_ts_ms, recs=recs
+            )
             if still_waiting:
                 self._pending_signals[instrument_key] = still_waiting
             else:
@@ -2159,112 +2510,31 @@ class CryptoDeskDaemon:
                 if (live_book.bid_qtys and live_book.ask_qtys)
                 else None
             )
-            scored: list[tuple[tuple[Signal, dict[str, float]], MetaScore]] = []
-            for sig in ready:
-                try:
-                    flow_snap = self._get_market_flow(sig.underlying).snapshot(exec_ts_ms)
-                    base_feats = self.feature_bridge.extract_features(
-                        sig.underlying,
-                        side=sig.side,
-                        as_of_ts_ms=exec_ts_ms,
-                        spread_bps=spread_bps,
-                        top_book_qty=top_book_qty,
-                        flow_snapshot=flow_snap,
-                    )
-                    bars_by_tf = {
-                        tf: self.feature_bridge.closed_bars(sig.underlying, tf, as_of_ts_ms=exec_ts_ms, limit=96)
-                        for tf in (3600, 14400, 86400)
-                    }
-                    m_score, enriched_feats = self.ml_meta_filter.score_signal(
-                        symbol=sig.underlying,
-                        side=sig.side,
-                        base_features=base_feats,
-                        as_of_ts_ms=exec_ts_ms,
-                        bars_by_tf=bars_by_tf,
-                    )
-                    self._last_meta_by_strategy[sig.strategy_id] = {
-                        "priority_score": m_score.priority_score,
-                        "conformal_lb": m_score.conformal_lower_bound,
-                        "vetoed": m_score.vetoed,
-                        "veto_reason": m_score.veto_reason,
-                        "ts_ms": exec_ts_ms,
-                    }
-                    scored.append(((sig, enriched_feats), m_score))
-                except Exception as exc:
-                    logger.exception("Pending signal ML scoring failed for %s", sig.strategy_id)
-                    results.append((None, f"ML_SCORE_ERROR:{type(exc).__name__}"))
-
+            scored = self._score_ready_pending_signals(
+                ready, exec_ts_ms=exec_ts_ms, spread_bps=spread_bps, top_book_qty=top_book_qty, results=results
+            )
             ranked = self.ml_meta_filter.rank_simultaneous_signals(scored)
-            viable_entries: list[tuple[Signal, dict[str, float], MetaScore]] = []
             recs = self.plugin_manager.records()
             shadow_ids = {sid for sid, rec in recs.items() if rec.manifest.lifecycle_state == "SHADOW"}
+            viable_entries: list[tuple[Signal, dict[str, float], MetaScore]] = []
             for (sig, enriched_feats), m_score in ranked:
                 if m_score.vetoed:
                     self._record_gate_event(
-                        sig,
-                        allowed=False,
-                        reason=m_score.veto_reason,
-                        shadow=sig.strategy_id in shadow_ids,
-                        spread_bps=spread_bps,
-                        eval_ts=exec_ts_ms,
+                        sig, allowed=False, reason=m_score.veto_reason,
+                        shadow=sig.strategy_id in shadow_ids, spread_bps=spread_bps, eval_ts=exec_ts_ms,
                     )
                     results.append((None, m_score.veto_reason))
-                    continue
-                viable_entries.append((sig, enriched_feats, m_score))
+                else:
+                    viable_entries.append((sig, enriched_feats, m_score))
 
             if self.settings.use_thesis_arbitrator and viable_entries:
-                # A/B candidates must never win a paper slot or inherit paper cooldowns.
-                shadow_entries = [e for e in viable_entries if e[0].strategy_id in shadow_ids]
-                viable_entries = [e for e in viable_entries if e[0].strategy_id not in shadow_ids]
-                arch_map = {
-                    sid: strategy_archetype(sid) for sid in recs
-                }
-                arb_cands = []
-                for idx, (sig, enriched_feats, m_score) in enumerate(viable_entries):
-                    r = recs.get(sig.strategy_id)
-                    arch = strategy_archetype(sig.strategy_id)
-                    tf_sec = int(r.manifest.timeframes_sec[0]) if (r and r.manifest.timeframes_sec) else 900
-                    arb_cands.append(
-                        ArbitrationCandidate(
-                            strategy_id=sig.strategy_id,
-                            underlying=sig.underlying,
-                            instrument_type=sig.instrument_type,
-                            archetype=arch,
-                            side=sig.side,
-                            confidence=max(0.05, min(0.99, float(m_score.priority_score) / 100.0)),
-                            timeframe_sec=tf_sec,
-                            payload=(idx, sig, enriched_feats, m_score),
-                        )
-                    )
-                arb_res = arbitrate_bar_candidates(
-                    arb_cands,
-                    open_positions=self.position_book.all_positions(),
-                    archetype_by_strategy=arch_map,
-                    recent_exits_by_underlying=self._recent_exits_by_underlying,
-                    now_ms=exec_ts_ms,
-                    defer_futures_flip=self.settings.paper_allocation_trial,
+                viable_entries = self._arbitrate_viable_entries(
+                    viable_entries, recs=recs, shadow_ids=shadow_ids,
+                    exec_ts_ms=exec_ts_ms, spread_bps=spread_bps, results=results,
                 )
-                for rej in arb_res.rejected:
-                    _, rej_sig, _, _ = rej.candidate.payload
-                    self._record_gate_event(
-                        rej_sig,
-                        allowed=False,
-                        reason=rej.reason,
-                        spread_bps=spread_bps,
-                        eval_ts=exec_ts_ms,
-                    )
-                    results.append((None, rej.reason))
-                viable_entries = [c.payload[1:] for c in arb_res.approved] + shadow_entries
-
             for sig, enriched_feats, m_score in viable_entries:
                 try:
-                    results.append(
-                        self._process_signal(
-                            sig,
-                            meta_score=m_score,
-                            meta_features=enriched_feats,
-                        )
-                    )
+                    results.append(self._process_signal(sig, meta_score=m_score, meta_features=enriched_feats))
                 except Exception as exc:
                     logger.exception("Pending signal execution failed for %s", sig.strategy_id)
                     results.append((None, f"EXEC_ERROR:{type(exc).__name__}"))
@@ -2277,24 +2547,31 @@ class CryptoDeskDaemon:
         live_book: BookSnapshot | None,
         spec: ContractSpec | None,
         now_ts_ms: int,
+        *,
+        shadow: bool = False,
     ) -> None:
         """Run regime-adaptive staged trade management (BE, Partial TP1, Runners, Structure Invalidation)."""
-        if decision_px <= 0.0:
+        if not 0.0 < decision_px < float("inf"):
             return
+        if live_book and live_book.ts_ms > 0 and now_ts_ms - live_book.ts_ms > 15_000:
+            live_book = None
         recs = self.plugin_manager.records()
         bid = live_book.bid_prices[0] if (live_book and live_book.bid_prices) else 0.0
         ask = live_book.ask_prices[0] if (live_book and live_book.ask_prices) else 0.0
         tick_sz = spec.tick_size if spec is not None else 0.1
         taker_r = spec.taker_fee_rate if spec is not None else 0.0005
 
-        for pos in list(self.position_book.all_positions()):
+        active = self.shadow_book if shadow else self.position_book
+        close = self._close_shadow_position if shadow else self._close_position
+        for pos in list(active.all_positions()):
             if pos.instrument_key != instrument_key:
                 continue
+            active.mark_for_decision(pos, decision_px)
             r = recs.get(pos.strategy_id)
             arch = strategy_archetype(pos.strategy_id)
             tf_sec = int(r.manifest.timeframes_sec[0]) if (r and r.manifest.timeframes_sec) else 900
             st = self._staged_runner_state.setdefault(
-                pos.position_id,
+                f"shadow:{pos.position_id}" if shadow else pos.position_id,
                 {
                     "initial_stop": (
                         pos.entry_price * (1 + (-1 if pos.side == "BUY" else 1) * pos.exit_plan.sl_pct)
@@ -2335,16 +2612,17 @@ class CryptoDeskDaemon:
                 regime=reg_snap,
             )
             if decision.action == "EXIT" and decision.exit_reason:
-                self._close_position(pos.position_id, decision.exit_reason)
+                close(pos.position_id, decision.exit_reason)
             elif decision.action == "PARTIAL_EXIT":
                 filled = self._partial_close_position(
-                    pos.position_id, decision.exit_reason or "PARTIAL_TP1", requested_qty=decision.partial_qty
+                    pos.position_id, decision.exit_reason or "PARTIAL_TP1",
+                    requested_qty=decision.partial_qty, shadow=shadow,
                 )
                 if filled is None:
                     continue
                 st["runner_mode"] = True
                 st["trail_stage"] = decision.trail_stage or "RUNNER_TRAIL"
-                self.position_book.update_position_stops(
+                active.update_position_stops(
                     pos.position_id,
                     stop_price=decision.new_stop_price,
                     target_price=decision.new_target_price,
@@ -2354,12 +2632,117 @@ class CryptoDeskDaemon:
                 st["runner_mode"] = bool(decision.runner_mode or st["runner_mode"])
                 if decision.trail_stage:
                     st["trail_stage"] = decision.trail_stage
-                self.position_book.update_position_stops(
+                active.update_position_stops(
                     pos.position_id,
                     stop_price=decision.new_stop_price,
                     target_price=decision.new_target_price,
                     trail_active=st["trail_stage"] != "INITIAL",
                 )
+
+    def _run_tick_pre_mtm_hooks(self, tick: Tick, spec: ContractSpec | None) -> None:
+        for label, fn in (
+            ("Funding settlement check", self._check_funding_settlement),
+            ("Blocked signal marking", lambda: self._mark_blocked_signals(tick)),
+            ("Tick recorder", lambda: self.recorder.record_tick(tick)),
+            ("Feature bridge tick ingest",
+             lambda: self.feature_bridge.ingest_tick(tick, symbol=spec.underlying if spec is not None else "")),
+        ):
+            try:
+                fn()
+            except Exception:
+                logger.exception("%s failed for %s", label, tick.instrument_key)
+
+    def _update_futures_telemetry_from_tick(self, tick: Tick, spec: ContractSpec) -> None:
+        prev = self._market_telemetry.get(spec.underlying, {})
+        spark = list(prev.get("sparkline") or [])
+        if not spark or spark[-1] != tick.ltp:
+            spark.append(tick.ltp)
+            if len(spark) > 60:
+                spark = spark[-60:]
+        spread_bps = prev.get("spread_bps", 0.0)
+        if tick.bid > 0.0 and tick.ask > tick.bid:
+            mid = 0.5 * (tick.bid + tick.ask)
+            spread_bps = round(((tick.ask - tick.bid) / mid) * 10_000.0, 2)
+        mark_px = tick.mark_price if (tick.mark_price and tick.mark_price > 0.0) else prev.get("mark_price")
+        spot_px = tick.spot_price if (tick.spot_price and tick.spot_price > 0.0) else prev.get("spot_price")
+        basis_bps = 0.0
+        if mark_px and spot_px and spot_px > 0.0:
+            basis_bps = round(((float(mark_px) - float(spot_px)) / float(spot_px)) * 10_000.0, 2)
+        elif mark_px and tick.ltp > 0.0:
+            basis_bps = round(((float(mark_px) - float(tick.ltp)) / float(tick.ltp)) * 10_000.0, 2)
+        self._market_telemetry[spec.underlying] = {
+            "ltp": tick.ltp,
+            "bid": tick.bid or prev.get("bid", 0.0),
+            "ask": tick.ask or prev.get("ask", 0.0),
+            "bid_qty": prev.get("bid_qty", 0),
+            "ask_qty": prev.get("ask_qty", 0),
+            "spread_bps": spread_bps,
+            "funding_rate": tick.funding_rate if tick.funding_rate is not None else prev.get("funding_rate"),
+            "mark_price": mark_px,
+            "spot_price": spot_px,
+            "basis_bps": basis_bps,
+            "oi": tick.oi,
+            "ts_ms": tick.ts_ms,
+            "sparkline": spark,
+        }
+        if tick.oi is not None and tick.oi > 0:
+            self._get_market_flow(spec.underlying).record_oi(tick.ts_ms, float(tick.oi))
+
+    def _run_tick_mtm_and_exits(
+        self,
+        tick: Tick,
+        decision_px: float,
+        raw_conflict: float | None,
+        live_book: BookSnapshot | None,
+        spec: ContractSpec | None,
+    ) -> bool:
+        with self._trade_lock:
+            for shadow in (False, True):
+                active = self.shadow_book if shadow else self.position_book
+                close = self._close_shadow_position if shadow else self._close_position
+                if self.settings.use_staged_trade_manager:
+                    try:
+                        self._evaluate_staged_exits_for_tick(
+                            tick.instrument_key, decision_px, live_book, spec, tick.ts_ms, shadow=shadow
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Staged exit failed for %s shadow=%s; running base stops", tick.instrument_key, shadow
+                        )
+                try:
+                    exits = active.mark_to_market(tick.instrument_key, decision_px, tick.ts_ms)
+                except Exception:
+                    logger.exception("MTM failed for %s shadow=%s", tick.instrument_key, shadow)
+                    continue
+                for pos, reason in exits:
+                    try:
+                        if reason == "PARTIAL_TP":
+                            self._partial_close_position(pos.position_id, reason, shadow=shadow)
+                        else:
+                            close(pos.position_id, reason)
+                    except Exception:
+                        logger.exception("Exit failed for %s shadow=%s", pos.position_id, shadow)
+                if not shadow:
+                    try:
+                        exiting_ids = {p.position_id for p, _ in exits}
+                        for pos in self.position_book.all_positions():
+                            if pos.instrument_key == tick.instrument_key and pos.position_id not in exiting_ids:
+                                self.paper_brain.record_tick(
+                                    pos,
+                                    book=live_book,
+                                    used_price=decision_px,
+                                    raw_conflict_ltp=raw_conflict,
+                                    ts_ms=tick.ts_ms,
+                                    entry_charges=self.position_book.remaining_entry_charges(pos.position_id),
+                                    fx=self.risk_gate.usd_inr_rate,
+                                    action="HOLD",
+                                )
+                    except Exception:
+                        logger.exception("Paper tick recording failed for %s", tick.instrument_key)
+            if self.risk_gate.check_daily_drawdown(self.position_book.all_positions()):
+                self.flatten_all("DAILY_LOSS_LIMIT")
+                return True
+        return False
 
     async def on_tick(self, tick: Tick) -> None:
         self.risk_gate.sync_utc_day(utc_day_iso())
@@ -2369,107 +2752,17 @@ class CryptoDeskDaemon:
         if previous and tick.funding_rate is None and previous.funding_rate is not None:
             tick = msgspec.structs.replace(tick, funding_rate=previous.funding_rate)
         self._last_ticks[tick.instrument_key] = tick
-        try:
-            self._check_funding_settlement()
-        except Exception:
-            logger.exception("Funding settlement check failed on tick %s", tick.instrument_key)
-        try:
-            self._mark_blocked_signals(tick)
-        except Exception:
-            logger.exception("Blocked signal marking failed for %s", tick.instrument_key)
-        try:
-            self.recorder.record_tick(tick)
-        except Exception:
-            logger.exception("Tick recorder failed for %s", tick.instrument_key)
 
         spec = self.resolver.get_spec(tick.instrument_key)
-        try:
-            self.feature_bridge.ingest_tick(tick, symbol=spec.underlying if spec is not None else "")
-        except Exception:
-            logger.exception("Feature bridge tick ingest failed for %s", tick.instrument_key)
+        self._run_tick_pre_mtm_hooks(tick, spec)
         if spec is not None and spec.instrument_type == "FUTURES":
-            prev = self._market_telemetry.get(spec.underlying, {})
-            spark = list(prev.get("sparkline") or [])
-            if not spark or spark[-1] != tick.ltp:
-                spark.append(tick.ltp)
-                if len(spark) > 60:
-                    spark = spark[-60:]
-            spread_bps = prev.get("spread_bps", 0.0)
-            if tick.bid > 0.0 and tick.ask > tick.bid:
-                mid = 0.5 * (tick.bid + tick.ask)
-                spread_bps = round(((tick.ask - tick.bid) / mid) * 10_000.0, 2)
-            mark_px = tick.mark_price if (tick.mark_price and tick.mark_price > 0.0) else prev.get("mark_price")
-            spot_px = tick.spot_price if (tick.spot_price and tick.spot_price > 0.0) else prev.get("spot_price")
-            basis_bps = 0.0
-            if mark_px and spot_px and spot_px > 0.0:
-                basis_bps = round(((float(mark_px) - float(spot_px)) / float(spot_px)) * 10_000.0, 2)
-            elif mark_px and tick.ltp > 0.0:
-                basis_bps = round(((float(mark_px) - float(tick.ltp)) / float(tick.ltp)) * 10_000.0, 2)
-            self._market_telemetry[spec.underlying] = {
-                "ltp": tick.ltp,
-                "bid": tick.bid or prev.get("bid", 0.0),
-                "ask": tick.ask or prev.get("ask", 0.0),
-                "bid_qty": prev.get("bid_qty", 0),
-                "ask_qty": prev.get("ask_qty", 0),
-                "spread_bps": spread_bps,
-                "funding_rate": tick.funding_rate if tick.funding_rate is not None else prev.get("funding_rate"),
-                "mark_price": mark_px,
-                "spot_price": spot_px,
-                "basis_bps": basis_bps,
-                "oi": tick.oi,
-                "ts_ms": tick.ts_ms,
-                "sparkline": spark,
-            }
-            if tick.oi is not None and tick.oi > 0:
-                self._get_market_flow(spec.underlying).record_oi(tick.ts_ms, float(tick.oi))
+            self._update_futures_telemetry_from_tick(tick, spec)
 
         live_book = self._books.get(tick.instrument_key)
         decision_px, raw_conflict = resolve_decision_price(
-            tick.ltp,
-            live_book,
-            tick_size=spec.tick_size if spec is not None else 0.01,
-            now_ts_ms=tick.ts_ms,
+            tick.ltp, live_book, tick_size=spec.tick_size if spec is not None else 0.01, now_ts_ms=tick.ts_ms
         )
-        drawdown_halted = False
-        try:
-            if self.settings.use_staged_trade_manager:
-                self._evaluate_staged_exits_for_tick(
-                    tick.instrument_key,
-                    decision_px,
-                    live_book,
-                    spec,
-                    tick.ts_ms,
-                )
-            exits = self.position_book.mark_to_market(tick.instrument_key, decision_px, tick.ts_ms)
-            exiting_ids = {p.position_id for p, _ in exits}
-            for pos in self.position_book.all_positions():
-                if pos.instrument_key == tick.instrument_key and pos.position_id not in exiting_ids:
-                    self.paper_brain.record_tick(
-                        pos,
-                        book=live_book,
-                        used_price=decision_px,
-                        raw_conflict_ltp=raw_conflict,
-                        ts_ms=tick.ts_ms,
-                        entry_charges=self.position_book.remaining_entry_charges(pos.position_id),
-                        fx=self.risk_gate.usd_inr_rate,
-                        action="HOLD",
-                    )
-            for pos, reason in exits:
-                if reason == "PARTIAL_TP":
-                    self._partial_close_position(pos.position_id, reason)
-                else:
-                    self._close_position(pos.position_id, reason)
-
-            shadow_exits = self.shadow_book.mark_to_market(tick.instrument_key, decision_px, tick.ts_ms)
-            for spos, sreason in shadow_exits:
-                self._close_shadow_position(spos.position_id, sreason)
-
-            if self.risk_gate.check_daily_drawdown(self.position_book.all_positions()):
-                self.flatten_all("DAILY_LOSS_LIMIT")
-                drawdown_halted = True
-        except Exception:
-            logger.exception("MTM / exit stage failed for %s; continuing bar building", tick.instrument_key)
-
+        drawdown_halted = self._run_tick_mtm_and_exits(tick, decision_px, raw_conflict, live_book, spec)
         if tick.instrument_key in self.rejected.keys:
             try:
                 self.rejected.mark(tick.instrument_key, decision_px, tick.ts_ms, live_book, self._research_spot(spec))
@@ -2479,20 +2772,21 @@ class CryptoDeskDaemon:
         self._last_processed_ms = now_ms()
 
         if not drawdown_halted:
-            try:
-                if self._pending_signals.get(tick.instrument_key):
-                    await asyncio.to_thread(self._flush_pending_signals, tick.instrument_key, exec_ts_ms=tick.ts_ms)
-            except Exception:
-                logger.exception("Pending signal flush failed for %s", tick.instrument_key)
-            try:
-                for sig in self.registry.dispatch_tick(tick):
-                    self._pending_signals.setdefault(sig.instrument_key, []).append(sig)
-            except Exception:
-                logger.exception("Tick strategy dispatch failed for %s", tick.instrument_key)
-
-        closed_bars = self.bar_builder.on_tick(tick)
-        for bar in closed_bars:
+            await self._dispatch_tick_signals(tick)
+        for bar in self.bar_builder.on_tick(tick):
             await self.on_candle(bar)
+
+    async def _dispatch_tick_signals(self, tick: Tick) -> None:
+        try:
+            if self._pending_signals.get(tick.instrument_key):
+                await asyncio.to_thread(self._flush_pending_signals, tick.instrument_key, exec_ts_ms=tick.ts_ms)
+        except Exception:
+            logger.exception("Pending signal flush failed for %s", tick.instrument_key)
+        try:
+            for sig in self.registry.dispatch_tick(tick):
+                self._pending_signals.setdefault(sig.instrument_key, []).append(sig)
+        except Exception:
+            logger.exception("Tick strategy dispatch failed for %s", tick.instrument_key)
 
     async def on_candle(self, candle: Candle) -> None:
         key = (candle.instrument_key, candle.timeframe_sec)
@@ -2560,139 +2854,136 @@ class CryptoDeskDaemon:
                 book=book,
             )
 
+    def _cmd_set_halted(self, payload: dict[str, Any]) -> dict[str, Any]:
+        halted = bool(payload.get("halted", True))
+        self.risk_gate.set_halted(halted, "MANUAL" if halted else "")
+        self._persist_manual_risk_state()
+        return {"status": "ok", "halted": self.risk_gate.halted}
+
+    def _cmd_pause_instrument(self, payload: dict[str, Any]) -> dict[str, Any]:
+        u = str(payload.get("underlying") or "").upper().strip()
+        if u not in SUPPORTED_UNDERLYINGS:
+            return {"status": "error", "reason": f"Unsupported underlying: {u}"}
+        want = payload.get("paused")
+        paused = (u not in self.risk_gate.paused_underlyings) if want is None else bool(want)
+        is_paused = self.risk_gate.set_underlying_paused(u, paused)
+        self._persist_manual_risk_state()
+        return {
+            "status": "ok",
+            "underlying": u,
+            "paused": is_paused,
+            "paused_underlyings": sorted(self.risk_gate.paused_underlyings),
+        }
+
+    def _cmd_close_position(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pid = str(payload.get("position_id") or "")
+        ledger = str(payload.get("ledger") or "auto").lower()
+        trade, used = None, ""
+        if ledger in ("auto", "main"):
+            trade = self._close_position(pid, "MANUAL_EXIT")
+            if trade is not None:
+                used = "main"
+        if trade is None and ledger in ("auto", "shadow"):
+            trade = self._close_shadow_position(pid, "MANUAL_EXIT")
+            if trade is not None:
+                used = "shadow"
+        return {
+            "status": "ok" if trade is not None else "not_found",
+            "position_id": pid,
+            "ledger": used,
+            "trade_id": trade.trade_id if trade is not None else "",
+            "net_pnl": trade.net_pnl if trade is not None else 0.0,
+        }
+
+    def _cmd_force_paper_trade(self, payload: dict[str, Any]) -> dict[str, Any]:
+        underlying = str(payload.get("underlying") or "BTC").upper().strip()
+        side = str(payload.get("side") or "BUY").upper().strip()
+        if side not in {"BUY", "SELL"}:
+            return {"status": "error", "reason": "side must be BUY or SELL"}
+        perp = self.resolver.resolve_perpetual(underlying)
+        tick = self._last_ticks.get(perp.instrument_key)
+        ref_px = tick.ltp if (tick and tick.ltp > 0.0) else float(payload.get("ref_price") or 0.0)
+        if ref_px <= 0.0:
+            return {"status": "error", "reason": f"No live market price yet for {underlying}"}
+        explicit_qty = payload.get("qty")
+        qty = int(explicit_qty) if explicit_qty else self._compute_paper_qty(perp.contract_value, ref_px)
+        sid = str(payload.get("strategy_id") or f"{underlying.lower()}_fut_trend_breakout")
+        sig = Signal(
+            signal_id=f"test_{uuid.uuid4().hex[:10]}",
+            strategy_id=sid,
+            instrument_key=perp.instrument_key,
+            side=side,
+            qty=max(1, qty),
+            ref_price=ref_px,
+            ts_ms=now_ms(),
+            meta={"reason": "manual_paper_smoke_test"},
+            exit_plan=ExitPlan(
+                sl_pct=0.015, target_pct=0.036, trail_activate_pct=0.014,
+                trail_step_pct=0.006, max_hold_min=240, max_spread_bps=50.0,
+            ),
+            underlying=underlying,
+            direction="BULL" if side == "BUY" else "BEAR",
+            instrument_type="FUTURES",
+        )
+        pos, reason = self._process_signal(
+            sig, allow_mirror=False, auto_size=not bool(explicit_qty), apply_smart_filters=False
+        )
+        if pos is None:
+            return {"status": "blocked", "reason": reason}
+        return {
+            "status": "ok", "position_id": pos.position_id, "instrument_key": pos.instrument_key,
+            "side": pos.side, "qty": pos.qty, "entry_price": pos.entry_price,
+            "stop_price": pos.stop_price, "target_price": pos.target_price, "strategy_id": pos.strategy_id,
+        }
+
+    def _cmd_mirror_toggle(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not bool(payload.get("paused", True)):
+            self.mirror.paused = True
+            self.mirror.last_error = "Paper-only desk: live order mirroring is locked off"
+            return {**self.mirror.status(), "paper_only": True}
+        return {**self.mirror.set_paused(True), "paper_only": True}
+
+    def _cmd_reconcile_plugins(self, _payload: dict[str, Any]) -> dict[str, Any]:
+        res = self.plugin_manager.reconcile()
+        return {
+            "status": "ok", "loaded": list(res.loaded), "reloaded": list(res.reloaded),
+            "draining": list(res.draining), "unregistered": list(res.unregistered), "errors": dict(res.errors),
+        }
+
+    def _cmd_paper_brain_toggle(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "paused" in payload:
+            enabled = not bool(payload["paused"])
+        elif "enabled" in payload:
+            enabled = bool(payload["enabled"])
+        else:
+            enabled = not self.paper_brain.enabled
+        new_enabled = self.paper_brain.set_enabled(enabled, ts_ms=now_ms())
+        return {"status": "ok", "enabled": new_enabled, "adjustments_paused": not new_enabled}
+
     def handle_command(self, cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if cmd == "set_halted":
-            halted = bool(payload.get("halted", True))
-            self.risk_gate.set_halted(halted, "MANUAL" if halted else "")
-            self._persist_manual_risk_state()
-            return {"status": "ok", "halted": self.risk_gate.halted}
-        if cmd == "pause_instrument":
-            u = str(payload.get("underlying") or "").upper().strip()
-            if u not in SUPPORTED_UNDERLYINGS:
-                return {"status": "error", "reason": f"Unsupported underlying: {u}"}
-            want = payload.get("paused")
-            paused = (u not in self.risk_gate.paused_underlyings) if want is None else bool(want)
-            is_paused = self.risk_gate.set_underlying_paused(u, paused)
-            self._persist_manual_risk_state()
-            return {
+        handlers = {
+            "set_halted": self._cmd_set_halted,
+            "pause_instrument": self._cmd_pause_instrument,
+            "flatten_all": lambda _p: {"status": "ok", **self.flatten_all_detailed("MANUAL_FLATTEN")},
+            "close_position": self._cmd_close_position,
+            "force_paper_trade": self._cmd_force_paper_trade,
+            "mirror_toggle": self._cmd_mirror_toggle,
+            "mirror_sync": lambda _p: {
                 "status": "ok",
-                "underlying": u,
-                "paused": is_paused,
-                "paused_underlyings": sorted(self.risk_gate.paused_underlyings),
-            }
-        if cmd == "flatten_all":
-            detail = self.flatten_all_detailed("MANUAL_FLATTEN")
-            return {"status": "ok", **detail}
-        if cmd == "close_position":
-            pid = str(payload.get("position_id") or "")
-            ledger = str(payload.get("ledger") or "auto").lower()
-            trade = None
-            used = ""
-            if ledger in ("auto", "main"):
-                trade = self._close_position(pid, "MANUAL_EXIT")
-                if trade is not None:
-                    used = "main"
-            if trade is None and ledger in ("auto", "shadow"):
-                trade = self._close_shadow_position(pid, "MANUAL_EXIT")
-                if trade is not None:
-                    used = "shadow"
-            return {
-                "status": "ok" if trade is not None else "not_found",
-                "position_id": pid,
-                "ledger": used,
-                "trade_id": trade.trade_id if trade is not None else "",
-                "net_pnl": trade.net_pnl if trade is not None else 0.0,
-            }
-        if cmd == "force_paper_trade":
-            underlying = str(payload.get("underlying") or "BTC").upper().strip()
-            side = str(payload.get("side") or "BUY").upper().strip()
-            if side not in {"BUY", "SELL"}:
-                return {"status": "error", "reason": "side must be BUY or SELL"}
-            perp = self.resolver.resolve_perpetual(underlying)
-            tick = self._last_ticks.get(perp.instrument_key)
-            ref_px = tick.ltp if (tick and tick.ltp > 0.0) else float(payload.get("ref_price") or 0.0)
-            if ref_px <= 0.0:
-                return {"status": "error", "reason": f"No live market price yet for {underlying}"}
-            explicit_qty = payload.get("qty")
-            qty = int(explicit_qty) if explicit_qty else self._compute_paper_qty(perp.contract_value, ref_px)
-            sid = str(payload.get("strategy_id") or f"{underlying.lower()}_fut_trend_breakout")
-            sig = Signal(
-                signal_id=f"test_{uuid.uuid4().hex[:10]}",
-                strategy_id=sid,
-                instrument_key=perp.instrument_key,
-                side=side,
-                qty=max(1, qty),
-                ref_price=ref_px,
-                ts_ms=now_ms(),
-                meta={"reason": "manual_paper_smoke_test"},
-                exit_plan=ExitPlan(
-                    sl_pct=0.015,
-                    target_pct=0.036,
-                    trail_activate_pct=0.014,
-                    trail_step_pct=0.006,
-                    max_hold_min=240,
-                    max_spread_bps=50.0,
-                ),
-                underlying=underlying,
-                direction="BULL" if side == "BUY" else "BEAR",
-                instrument_type="FUTURES",
-            )
-            pos, reason = self._process_signal(
-                sig,
-                allow_mirror=False,
-                auto_size=not bool(explicit_qty),
-                apply_smart_filters=False,
-            )
-            if pos is None:
-                return {"status": "blocked", "reason": reason}
-            return {
+                "wallet_balance_inr": self.mirror.sync_wallet_balance(),
+                "error": self.mirror.last_error,
+            },
+            "reconcile_plugins": self._cmd_reconcile_plugins,
+            "generate_digest": lambda p: {
                 "status": "ok",
-                "position_id": pos.position_id,
-                "instrument_key": pos.instrument_key,
-                "side": pos.side,
-                "qty": pos.qty,
-                "entry_price": pos.entry_price,
-                "stop_price": pos.stop_price,
-                "target_price": pos.target_price,
-                "strategy_id": pos.strategy_id,
-            }
-        if cmd == "mirror_toggle":
-            want_paused = bool(payload.get("paused", True))
-            if not want_paused:
-                self.mirror.paused = True
-                self.mirror.last_error = "Paper-only desk: live order mirroring is locked off"
-                return {**self.mirror.status(), "paper_only": True}
-            return {**self.mirror.set_paused(True), "paper_only": True}
-        if cmd == "mirror_sync":
-            bal = self.mirror.sync_wallet_balance()
-            return {"status": "ok", "wallet_balance_inr": bal, "error": self.mirror.last_error}
-        if cmd == "reconcile_plugins":
-            res = self.plugin_manager.reconcile()
-            return {
-                "status": "ok",
-                "loaded": list(res.loaded),
-                "reloaded": list(res.reloaded),
-                "draining": list(res.draining),
-                "unregistered": list(res.unregistered),
-                "errors": dict(res.errors),
-            }
-        if cmd == "generate_digest":
-            digest = self.generate_daily_digest(trigger=str(payload.get("trigger") or "manual"))
-            return {"status": "ok", "digest": digest}
-        if cmd == "paper_brain_status":
-            return {"status": "ok", **self.paper_brain.snapshot()}
-        if cmd == "paper_brain_toggle":
-            if "paused" in payload:
-                enabled = not bool(payload["paused"])
-            elif "enabled" in payload:
-                enabled = bool(payload["enabled"])
-            else:
-                enabled = not self.paper_brain.enabled
-            new_enabled = self.paper_brain.set_enabled(enabled, ts_ms=now_ms())
-            return {"status": "ok", "enabled": new_enabled, "adjustments_paused": not new_enabled}
-        if cmd == "shadow_condors_status":
-            return {"status": "ok", **self.shadow_condors_snapshot()}
-        return {"status": "unknown_command"}
+                "digest": self.generate_daily_digest(trigger=str(p.get("trigger") or "manual")),
+            },
+            "paper_brain_status": lambda _p: {"status": "ok", **self.paper_brain.snapshot()},
+            "paper_brain_toggle": self._cmd_paper_brain_toggle,
+            "shadow_condors_status": lambda _p: {"status": "ok", **self.shadow_condors_snapshot()},
+        }
+        handler = handlers.get(cmd)
+        return handler(payload) if handler is not None else {"status": "unknown_command"}
 
     def _build_options_telemetry(self) -> list[dict[str, Any]]:
         from datetime import UTC, datetime
@@ -2727,8 +3018,8 @@ class CryptoDeskDaemon:
                     hrs = (exp_dt - now_dt).total_seconds() / 3600.0
                     hours_to_expiry = round(max(0.0, hrs), 1)
                     hours_to_roll_cutoff = round(max(0.0, hrs - 2.0), 1)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Option expiry parse failed for %s: %s", u, exc)
             rows.append(
                 {
                     "underlying": u,
@@ -2744,6 +3035,31 @@ class CryptoDeskDaemon:
             )
         return rows
 
+    @staticmethod
+    def _scanner_status_tag(
+        sid: str,
+        manifest: Any,
+        strat: Any,
+        sc: dict[str, Any],
+        *,
+        open_sids: set[str],
+        shadow_open_sids: set[str],
+        locked: set[str],
+    ) -> str:
+        if sid in open_sids:
+            return "IN_POSITION"
+        if sid in shadow_open_sids:
+            return "SHADOW_OPEN"
+        if not manifest.enabled:
+            return "DISABLED"
+        if strat is None:
+            return "UNAVAILABLE"
+        if sid in locked:
+            return "STREAK_LOCK"
+        if manifest.lifecycle_state == "SHADOW":
+            return "SHADOW"
+        return "SCANNING" if sc.get("session_open", True) else "OFF_SESSION"
+
     def _build_scanner_rows(self) -> list[dict[str, Any]]:
         now = now_ms()
         rows: list[dict[str, Any]] = []
@@ -2752,14 +3068,11 @@ class CryptoDeskDaemon:
         locked = set(self.risk_gate.locked_strategies(self.risk_gate.max_strategy_loss_streak))
         recs = self.plugin_manager.records()
         for sid in sorted(recs.keys()):
-            rec = recs[sid]
-            m = rec.manifest
+            m = recs[sid].manifest
             strat = self.registry.get(sid)
             scanner_fn = getattr(strat, "scanner_status", None)
             sc = scanner_fn(now) if callable(scanner_fn) else {}
             u = m.underlying.upper()
-            reg = self._regime_1h.get(u, {})
-            gate = self._last_gate_by_strategy.get(sid, {})
             contract = (
                 f"{u} ATM Opt"
                 if m.instrument_type == "OPTIONS"
@@ -2770,35 +3083,25 @@ class CryptoDeskDaemon:
                 pe_k = str(getattr(strat, "pe_key", "") or "").split(":", 1)[-1]
                 if ce_k or pe_k:
                     contract = f"{ce_k} / {pe_k}"
-            if sid in open_sids:
-                status_tag = "IN_POSITION"
-            elif sid in shadow_open_sids:
-                status_tag = "SHADOW_OPEN"
-            elif not m.enabled:
-                status_tag = "DISABLED"
-            elif strat is None:
-                status_tag = "UNAVAILABLE"
-            elif sid in locked:
-                status_tag = "STREAK_LOCK"
-            elif m.lifecycle_state == "SHADOW":
-                status_tag = "SHADOW"
-            elif sc.get("session_open", True):
-                status_tag = "SCANNING"
-            else:
-                status_tag = "OFF_SESSION"
             rows.append(
                 {
                     "strategy_id": sid,
                     "underlying": u,
                     "instrument_type": m.instrument_type,
                     "lifecycle_state": m.lifecycle_state,
-                    "status": status_tag,
+                    "status": self._scanner_status_tag(
+                        sid, m, strat, sc, open_sids=open_sids, shadow_open_sids=shadow_open_sids, locked=locked
+                    ),
                     "timeframe_min": sc.get("timeframe_min", max(1, m.timeframes_sec[0] // 60)),
                     "bars": sc.get("bars", 0),
-                    "regime_1h": reg.get("trend", "—"),
+                    "regime_1h": self._regime_1h.get(u, {}).get("trend", "—"),
+                    "evaluations": self.registry.candle_counts.get(sid, (0, 0, 0)),
+                    "gate_counts": self._gate_counts.get((m.lifecycle_state, sid), (0, 0)),
+                    "trial_counts": self._gate_counts.get(("TRIAL", sid), (0, 0)),
+                    "last_trial": self._trial_results.get(sid),
                     "state_note": sc.get("state", "Warming up"),
                     "contract": contract,
-                    "last_gate": gate.get("reason", "—"),
+                    "last_gate": self._last_gate_by_strategy.get(sid, {}).get("reason", "—"),
                 }
             )
         return rows
@@ -2836,6 +3139,7 @@ class CryptoDeskDaemon:
                 "market_count": len(self._market_telemetry),
                 "reconnect_count": self.feed.reconnect_count,
                 "stall_reconnects": self.feed.stall_reconnects,
+                "trade_prints_rejected": self.feed.trade_prints_rejected,
             },
             "market": dict(self._market_telemetry),
             "regime_1h": dict(self._regime_1h),
@@ -2855,69 +3159,69 @@ class CryptoDeskDaemon:
             "desk_backup": self.desk_backup.status(),
             "thesis_arbitrator_enabled": bool(self.settings.use_thesis_arbitrator),
             "staged_trade_manager_enabled": bool(self.settings.use_staged_trade_manager),
+            "checkmate_worker": self.checkmate_ml_shadow.model_status,
+            "checkmate_batch": self.checkmate_ml_shadow.dashboard_snapshot(),
             "shadow_condors": self.shadow_condors_snapshot(),
             "rwa_underlyings": list(RWA_UNDERLYINGS),
         }
+
+    def _apply_rest_metadata_tick(self, tick: Tick, previous: Tick | None) -> None:
+        if previous is not None:
+            self._last_ticks[tick.instrument_key] = msgspec.structs.replace(
+                previous,
+                funding_rate=tick.funding_rate if tick.funding_rate is not None else previous.funding_rate,
+                mark_price=tick.mark_price if tick.mark_price else previous.mark_price,
+                spot_price=tick.spot_price if tick.spot_price else previous.spot_price,
+                oi=tick.oi if tick.oi is not None else previous.oi,
+            )
+        spec = self.resolver.get_spec(tick.instrument_key)
+        if spec is None or spec.instrument_type != "FUTURES":
+            return
+        prev_tel = self._market_telemetry.get(spec.underlying)
+        if prev_tel is not None:
+            for key, val in (
+                ("funding_rate", tick.funding_rate),
+                ("mark_price", tick.mark_price or None),
+                ("spot_price", tick.spot_price or None),
+                ("oi", tick.oi),
+            ):
+                if val is not None:
+                    prev_tel[key] = val
+        if tick.oi is not None and tick.oi > 0:
+            self._get_market_flow(spec.underlying).record_oi(tick.ts_ms, float(tick.oi))
 
     async def poll_rest_tickers_once(self, *, metadata_only: bool = False) -> int:
         """Fetch a REST /v2/tickers snapshot for subscribed symbols; decouple funding/OI when WS is healthy."""
         if not self._symbol_to_key:
             return 0
-        tickers = await asyncio.to_thread(
-            self.resolver.fetch_live_tickers,
-            set(self._symbol_to_key.keys()),
-        )
+        tickers = await asyncio.to_thread(self.resolver.fetch_live_tickers, set(self._symbol_to_key.keys()))
         count = 0
         for sym, row in tickers.items():
-            payload = dict(row)
-            payload["type"] = "v2/ticker"
-            payload["symbol"] = sym
-            tick, _ = parse_delta_message(
-                payload,
-                self._symbol_to_key,
-                funding_is_percent=True,
+            payload = {**row, "type": "v2/ticker", "symbol": sym}
+            tick, _ = parse_delta_message(payload, self._symbol_to_key, funding_is_percent=True)
+            if tick is None or not row.get("timestamp"):
+                continue
+            fresh = (
+                self.feed._is_fresh_exchange_ts(tick.ts_ms)
+                if metadata_only
+                else (abs(now_ms() - tick.ts_ms) <= 60_000)
             )
-            if tick is not None and row.get("timestamp"):
-                if metadata_only:
-                    if not self.feed._is_fresh_exchange_ts(tick.ts_ms):
-                        continue
-                elif abs(now_ms() - tick.ts_ms) > 60_000:
-                    continue
-                previous = self._last_ticks.get(tick.instrument_key)
-                if metadata_only:
-                    if previous is not None:
-                        self._last_ticks[tick.instrument_key] = msgspec.structs.replace(
-                            previous,
-                            funding_rate=tick.funding_rate if tick.funding_rate is not None else previous.funding_rate,
-                            mark_price=tick.mark_price if tick.mark_price else previous.mark_price,
-                            spot_price=tick.spot_price if tick.spot_price else previous.spot_price,
-                            oi=tick.oi if tick.oi is not None else previous.oi,
-                        )
-                    spec = self.resolver.get_spec(tick.instrument_key)
-                    if spec is not None and spec.instrument_type == "FUTURES":
-                        prev_tel = self._market_telemetry.get(spec.underlying)
-                        if prev_tel is not None:
-                            if tick.funding_rate is not None:
-                                prev_tel["funding_rate"] = tick.funding_rate
-                            if tick.mark_price:
-                                prev_tel["mark_price"] = tick.mark_price
-                            if tick.spot_price:
-                                prev_tel["spot_price"] = tick.spot_price
-                            if tick.oi is not None:
-                                prev_tel["oi"] = tick.oi
-                        if tick.oi is not None and tick.oi > 0:
-                            self._get_market_flow(spec.underlying).record_oi(tick.ts_ms, float(tick.oi))
-                    count += 1
-                    continue
-                if previous and tick.ts_ms <= previous.ts_ms:
-                    if tick.funding_rate is not None:
-                        self._last_ticks[tick.instrument_key] = msgspec.structs.replace(
-                            previous, funding_rate=tick.funding_rate
-                        )
-                    continue
-                self._last_data_ts_ms = max(self._last_data_ts_ms, tick.ts_ms)
-                await self.on_tick(tick)
+            if not fresh:
+                continue
+            previous = self._last_ticks.get(tick.instrument_key)
+            if metadata_only:
+                self._apply_rest_metadata_tick(tick, previous)
                 count += 1
+                continue
+            if previous and tick.ts_ms <= previous.ts_ms:
+                if tick.funding_rate is not None:
+                    self._last_ticks[tick.instrument_key] = msgspec.structs.replace(
+                        previous, funding_rate=tick.funding_rate
+                    )
+                continue
+            self._last_data_ts_ms = max(self._last_data_ts_ms, tick.ts_ms)
+            await self.on_tick(tick)
+            count += 1
         return count
 
     async def check_exchange_status(self) -> None:
@@ -3006,7 +3310,8 @@ class CryptoDeskDaemon:
                 continue
             try:
                 perp = self.resolver.resolve_perpetual(u)
-            except Exception:
+            except Exception as exc:
+                logger.debug("Perpetual resolve skipped for %s: %s", u, exc)
                 continue
             t = self._last_ticks.get(perp.instrument_key)
             if t is not None:
@@ -3042,6 +3347,7 @@ class CryptoDeskDaemon:
                     exit_context={"settlement": "OPTION_EXPIRY", "intrinsic_px": float(intrinsic_px)},
                 )
                 if trade is not None:
+                    self._staged_runner_state.pop(pos.position_id, None)
                     settled += 1
                     self.risk_gate.record_realized_pnl(
                         trade.net_pnl, strategy_id=pos.strategy_id, position_net=trade.net_pnl
@@ -3076,6 +3382,7 @@ class CryptoDeskDaemon:
                     exit_context={"settlement": "OPTION_EXPIRY", "intrinsic_px": float(intrinsic_px)},
                 )
                 if strade is not None:
+                    self._staged_runner_state.pop(f"shadow:{spos.position_id}", None)
                     settled += 1
                     self._shadow_cumulative_pnl = round(self._shadow_cumulative_pnl + strade.net_pnl, 2)
         return settled
@@ -3096,6 +3403,26 @@ class CryptoDeskDaemon:
                 raise
             except Exception as exc:
                 logger.warning("Periodic time-stop sweep failed: %s", exc)
+
+    def _apply_warmup_candle_batch(
+        self, tf_sec: int, batch: list[tuple[str, Candle]], context: dict[Any, Any]
+    ) -> int:
+        added = 0
+        for u, candle in sorted(batch, key=lambda pair: (pair[1].ts_ms, pair[0] not in {"BTC", "ETH"})):
+            key = (candle.instrument_key, tf_sec)
+            if candle.ts_ms <= self._last_candle_ts.get(key, 0):
+                continue
+            end_ms = candle.ts_ms + tf_sec * 1000
+            snapshot = context.get((candle.instrument_key, end_ms)) if tf_sec >= 3600 else None
+            if snapshot and snapshot.oi > 0:
+                candle = msgspec.structs.replace(candle, oi=snapshot.oi)
+            self._last_candle_ts[key] = candle.ts_ms
+            self.feature_bridge.ingest_candle(candle, symbol=u, historical=True)
+            if tf_sec == 3600:
+                self._update_1h_regime(u, candle)
+            self.registry.warm_candle(candle, snapshot)
+            added += 1
+        return added
 
     async def warmup_history_candles(self, *, lookback_sec: int = 86_400) -> int:
         """Seed closed 5m/15m/30m/1h/2h/4h historical candles on startup so all strategies & regimes are warm."""
@@ -3129,37 +3456,25 @@ class CryptoDeskDaemon:
                 except Exception as exc:
                     logger.warning("History candle warmup failed for %s (%s): %s", perp.trading_symbol, res_str, exc)
                     continue
-                for r in rows:
-                    t_sec = int(r["time"])
-                    if t_sec >= current_bucket_sec:
-                        continue
-                    candle = Candle(
-                        instrument_key=perp.instrument_key,
-                        timeframe_sec=tf_sec,
-                        ts_ms=t_sec * 1000,
-                        open=float(r["open"]),
-                        high=float(r["high"]),
-                        low=float(r["low"]),
-                        close=float(r["close"]),
-                        volume=int(float(r.get("volume") or 0)),
-                        oi=0,
+                batch.extend(
+                    (
+                        u,
+                        Candle(
+                            instrument_key=perp.instrument_key,
+                            timeframe_sec=tf_sec,
+                            ts_ms=int(r["time"]) * 1000,
+                            open=float(r["open"]),
+                            high=float(r["high"]),
+                            low=float(r["low"]),
+                            close=float(r["close"]),
+                            volume=int(float(r.get("volume") or 0)),
+                            oi=0,
+                        ),
                     )
-                    batch.append((u, candle))
-            # Cross-asset momentum needs the BTC/ETH bars at each SOL close, never future bars.
-            for u, candle in sorted(batch, key=lambda pair: (pair[1].ts_ms, pair[0] not in {"BTC", "ETH"})):
-                key = (candle.instrument_key, tf_sec)
-                if candle.ts_ms <= self._last_candle_ts.get(key, 0):
-                    continue
-                end_ms = candle.ts_ms + tf_sec * 1000
-                snapshot = context.get((candle.instrument_key, end_ms)) if tf_sec >= 3600 else None
-                if snapshot and snapshot.oi > 0:
-                    candle = msgspec.structs.replace(candle, oi=snapshot.oi)
-                self._last_candle_ts[key] = candle.ts_ms
-                self.feature_bridge.ingest_candle(candle, symbol=u, historical=True)
-                if tf_sec == 3600:
-                    self._update_1h_regime(u, candle)
-                self.registry.warm_candle(candle, snapshot)
-                total_bars += 1
+                    for r in rows
+                    if int(r["time"]) < current_bucket_sec
+                )
+            total_bars += self._apply_warmup_candle_batch(tf_sec, batch, context)
         return total_bars
 
     async def universe_refresh_loop(self, interval_sec: float = 1800.0) -> None:
@@ -3168,8 +3483,8 @@ class CryptoDeskDaemon:
             await asyncio.sleep(interval_sec)
             try:
                 await asyncio.to_thread(self.recorder.flush)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Recorder flush before universe refresh failed: %s", exc)
             try:
                 await asyncio.to_thread(self.bootstrap_universe, fetch_live_products=True)
             except asyncio.CancelledError:
@@ -3216,8 +3531,8 @@ class CryptoDeskDaemon:
                 loaded = json.loads(frozen_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, list):
                     frozen_list = [str(x) for x in loaded if str(x).strip()]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed loading frozen_strategies.json: %s", exc)
         try:
             research = self._research_snapshot()
         except Exception:
@@ -3269,18 +3584,42 @@ class CryptoDeskDaemon:
         finally:
             self.release_engine_lock()
 
-    async def _run_forever_inner(self) -> None:
-        if self.mirror.configured and not self.mirror.paused:
+    async def _sync_startup_wallet_fx(self) -> None:
+        if not (self.mirror.configured and not self.mirror.paused):
+            return
+        try:
+            await asyncio.to_thread(self.mirror.sync_wallet_balance)
+            live_fx = float(self.mirror.usd_inr_rate or 0.0)
+            if 50.0 <= live_fx <= 150.0:
+                self.broker.usd_inr_rate = live_fx
+                self.position_book.usd_inr_rate = live_fx
+                self.shadow_book.usd_inr_rate = live_fx
+                self.risk_gate.usd_inr_rate = live_fx
+        except Exception as exc:
+            logger.warning("Startup wallet sync failed: %s", exc)
+
+    async def _bg_warmup_loop(self) -> None:
+        try:
+            bars = await self.warmup_history_candles()
+            logger.info("Background history candle warmup complete (%d bars)", bars)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background history candle warmup failed: %s", exc)
+
+    async def _desk_backup_loop(self) -> None:
+        await asyncio.sleep(30.0)
+        while True:
             try:
-                await asyncio.to_thread(self.mirror.sync_wallet_balance)
-                live_fx = float(self.mirror.usd_inr_rate or 0.0)
-                if 50.0 <= live_fx <= 150.0:
-                    self.broker.usd_inr_rate = live_fx
-                    self.position_book.usd_inr_rate = live_fx
-                    self.shadow_book.usd_inr_rate = live_fx
-                    self.risk_gate.usd_inr_rate = live_fx
+                await asyncio.to_thread(self.desk_backup.run)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                logger.warning("Startup wallet sync failed: %s", exc)
+                logger.warning("Automated SQLite backup loop error: %s", exc)
+            await asyncio.sleep(900.0)
+
+    async def _run_forever_inner(self) -> None:
+        await self._sync_startup_wallet_fx()
         await asyncio.to_thread(self.bootstrap_universe, fetch_live_products=True)
         try:
             await self.poll_rest_tickers_once()
@@ -3289,76 +3628,27 @@ class CryptoDeskDaemon:
         self.bus.subscribe("tick", self.on_tick)
         self.bus.subscribe("book", self.on_book)
         self.bus.subscribe("trade_print", self.on_trade_print)
-
-        async def _bg_warmup() -> None:
-            try:
-                bars = await self.warmup_history_candles()
-                logger.info("Background history candle warmup complete (%d bars)", bars)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Background history candle warmup failed: %s", exc)
-
-        async def _desk_backup_loop() -> None:
-            await asyncio.sleep(30.0)
-            while True:
-                try:
-                    await asyncio.to_thread(self.desk_backup.run)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning("Automated SQLite backup loop error: %s", exc)
-                await asyncio.sleep(900.0)
-
-        research_task = asyncio.create_task(self._research_loop())
-        heartbeat_task = asyncio.create_task(self._watch_engine())
-        warmup_task = asyncio.create_task(_bg_warmup())
-        watch_task = asyncio.create_task(self.plugin_manager.watch_loop(interval_sec=15.0))
-        feed_task = asyncio.create_task(self.feed.run())
-        rest_task = asyncio.create_task(self.rest_poll_loop(interval_sec=10.0))
-        flush_task = asyncio.create_task(self.recorder_flush_loop(interval_sec=300.0))
-        wallet_task = asyncio.create_task(self.wallet_sync_loop(interval_sec=60.0))
-        time_stop_task = asyncio.create_task(self.time_stop_loop(interval_sec=30.0))
-        refresh_task = asyncio.create_task(self.universe_refresh_loop(interval_sec=1800.0))
-        digest_task = asyncio.create_task(self.daily_digest_loop())
-        status_task = asyncio.create_task(self.exchange_status_loop())
-        backup_task = asyncio.create_task(_desk_backup_loop())
-        condor_task = asyncio.create_task(self.shadow_condor_loop(interval_sec=180.0))
+        tasks = (
+            asyncio.create_task(self._bg_warmup_loop()),
+            asyncio.create_task(self.checkmate_ml_shadow.refresh_loop(self.data_dir / "market_history")),
+            asyncio.create_task(self.plugin_manager.watch_loop(interval_sec=15.0)),
+            asyncio.create_task(self.feed.run()),
+            asyncio.create_task(self.rest_poll_loop(interval_sec=10.0)),
+            asyncio.create_task(self.recorder_flush_loop(interval_sec=300.0)),
+            asyncio.create_task(self.wallet_sync_loop(interval_sec=60.0)),
+            asyncio.create_task(self.time_stop_loop(interval_sec=30.0)),
+            asyncio.create_task(self.universe_refresh_loop(interval_sec=1800.0)),
+            asyncio.create_task(self.daily_digest_loop()),
+            asyncio.create_task(self.exchange_status_loop()),
+            asyncio.create_task(self._desk_backup_loop()),
+            asyncio.create_task(self.shadow_condor_loop(interval_sec=180.0)),
+            asyncio.create_task(self._research_loop()),
+            asyncio.create_task(self._watch_engine()),
+        )
         try:
-            await asyncio.gather(
-                warmup_task,
-                watch_task,
-                feed_task,
-                rest_task,
-                flush_task,
-                wallet_task,
-                time_stop_task,
-                refresh_task,
-                digest_task,
-                status_task,
-                backup_task,
-                condor_task,
-                research_task,
-                heartbeat_task,
-            )
+            await asyncio.gather(*tasks)
         finally:
             await self.feed.stop()
-            tasks = (
-                warmup_task,
-                watch_task,
-                feed_task,
-                rest_task,
-                flush_task,
-                wallet_task,
-                time_stop_task,
-                refresh_task,
-                digest_task,
-                status_task,
-                backup_task,
-                condor_task,
-                research_task,
-                heartbeat_task,
-            )
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

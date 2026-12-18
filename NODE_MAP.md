@@ -1,0 +1,218 @@
+# NODE_MAP.md — CRYPTO (ALL SUBFOLDERS + DASHBOARD)
+
+- `ALL11` (research/run_all11_sniper_sweep.py) -> research/dissect_all11_microstructure.py, research/fetch_all11_complete_audit.py
+- `AUDIT_JSON` (research/run_inverted_pyramid_v3_mega.py) -> research/fetch_delta_top20_and_audit_api.py
+- `ArbitrationCandidate` (strategy/thesis_arbitrator.py) -> daemon.py, tests/test_ai_studio_upgrades.py, tests/test_paper_allocation.py
+- `BASE_URL` (research/fetch_multitimeframe_and_oi.py) -> research/fetch_all11_complete_audit.py
+- `BarBuilder` (feed/bar_builder.py) -> daemon.py, feature_bridge.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_desk_sync.py
+- `BaseStrategy` (strategy/base.py) -> strategy/loader.py, strategy/plugins/_engines.py, tests/test_wave2_fixes.py
+- `BookSnapshot` (core/models.py) -> daemon.py, execution/paper_brain.py, execution/paper_broker.py, execution/rejected.py, feature_bridge.py, feed/delta_ws.py, feed/market_flow.py, feed/market_recorder.py, replay.py, strategy/base.py, strategy/plugins/_engines.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_wave2_fixes.py
+- `CORE8` (research/run_naked_truth_audit.py) -> research/fetch_multitimeframe_and_oi.py
+- `Candle` (core/models.py) -> backtest_delta.py, daemon.py, feature_bridge.py, feed/bar_builder.py, feed/market_recorder.py, ml_meta_filter.py, replay.py, strategy/base.py, strategy/plugins/_engines.py, strategy/plugins/_helpers.py, tests/_factories.py, tests/test_ai_studio_upgrades.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `CartridgeScorecard` (execution/governor.py) -> tests/test_audit_regressions.py
+- `CondorBookState` (execution/iron_condor.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `CondorLegQuote` (execution/iron_condor.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `CondorPlan` (execution/iron_condor.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `ContractSpec` (core/models.py) -> daemon.py, execution/paper_brain.py, execution/paper_broker.py, execution/position_book.py, execution/rejected.py, feed/delta_resolver.py, tests/_factories.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_hyper_mode.py, tests/test_rejected_research.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `CryptoDeskDaemon` (daemon.py) -> run_desk.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_paper_allocation.py, tests/test_rejected_research.py, tests/test_run_desk_restart.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `DeltaFeed` (feed/delta_ws.py) -> daemon.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `DeltaLiveMirror` (execution/delta_live_mirror.py) -> daemon.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py
+- `DeltaProductResolver` (feed/delta_resolver.py) -> backtest_delta.py, daemon.py, replay.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_phase2_realism.py
+- `DeskBackup` (core/desk_backup.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `DeskStore` (core/store.py) -> core/desk_research.py, core/quant_digest.py, daemon.py, dashboard/app.py, execution/delta_live_mirror.py, execution/paper_brain.py, execution/position_book.py, execution/rejected.py, replay.py, replay_brain.py, run_research_lab.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_phase2_realism.py, tests/test_rejected_research.py, tests/test_ui_authority_refactor.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `DuckDBGovernor` (execution/governor.py) -> run_governor.py, tests/test_audit_regressions.py
+- `DynamicPluginManager` (strategy/loader.py) -> daemon.py, replay.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `EventBus` (core/event_bus.py) -> daemon.py, feed/delta_ws.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `ExitPlan` (core/models.py) -> backtest_delta.py, daemon.py, execution/position_book.py, strategy/loader.py, strategy/plugins/_engines.py, tests/_factories.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_phase2_realism.py, tests/test_rejected_research.py, tests/test_risk_gate_hardening.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `FEATURE_FAMILIES` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `FeatureBridge` (feature_bridge.py) -> daemon.py, tests/test_ai_studio_upgrades.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_wave1_fixes.py
+- `FlowSnapshot` (feed/market_flow.py) -> execution/paper_brain.py, tests/test_ai_studio_upgrades.py
+- `FuturesBasisSnapbackStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py
+- `FuturesBasisSpotFadeStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py
+- `FuturesClimaxSpikeFadeStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_hyper_mode.py
+- `FuturesFakeoutTrapStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py
+- `FuturesFundingCLVFadeStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py
+- `FuturesInsideBarBreakoutStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py, tests/test_wave2_fixes.py
+- `FuturesLiqFlushSpringboardStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py
+- `FuturesMondayLowVolTrapStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py
+- `FuturesOILeverageMomentumStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_hyper_mode.py
+- `FuturesOIMomentumBuildStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py
+- `FuturesTrendBreakoutStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_crypto_desk.py
+- `FuturesTrendPullbackStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py
+- `FuturesVWAPMeanReversionStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_crypto_desk.py
+- `FuturesVolatilitySqueezeStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py
+- `GST` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `M` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `MAX_REST_RESPONSE_BYTES` (feed/delta_resolver.py) -> tests/test_audit_regressions.py
+- `MLMetaFilter` (ml_meta_filter.py) -> daemon.py, research/prewarm_ml_meta.py, tests/test_ai_studio_upgrades.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_wave1_fixes.py
+- `MarketDataRecorder` (feed/market_recorder.py) -> daemon.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_wave1_fixes.py
+- `MarketFlow` (feed/market_flow.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `MetaScore` (ml_meta_filter.py) -> daemon.py
+- `N_CPUS` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `OUT_DIR` (research/run_naked_truth_audit.py) -> research/dissect_all11_microstructure.py, research/fetch_all11_complete_audit.py, research/fetch_multitimeframe_and_oi.py, research/run_all11_sniper_sweep.py, research/run_inverted_pyramid_v2.py, research/run_inverted_pyramid_v3_mega.py
+- `ObservationOutcomeModel` (execution/paper_brain.py) -> tests/test_ai_studio_upgrades.py
+- `OptionStrategy` (strategy/base.py) -> daemon.py
+- `OptionsDirectionalMomentumStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_crypto_desk.py
+- `OptionsIronCondorStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_bangon_portfolio.py, tests/test_ml_meta_and_upgrades.py, tests/test_wave1_fixes.py
+- `OptionsSqueezeBreakoutStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py
+- `OptionsTrendBreakoutStrategy` (strategy/plugins/_engines.py) -> backtest_delta.py, tests/test_crypto_desk.py
+- `Order` (core/models.py) -> daemon.py, dashboard/static/dashboard.js, dashboard/static/index.html, execution/paper_broker.py, execution/position_book.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_desk_sync.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `P0` (research/run_naked_truth_audit.py) -> research/run_all11_sniper_sweep.py
+- `PaperBrain` (execution/paper_brain.py) -> daemon.py, dashboard/static/index.html, replay_brain.py, tests/test_ai_studio_upgrades.py, tests/test_wave2_fixes.py
+- `PaperBroker` (execution/paper_broker.py) -> daemon.py, execution/rejected.py, replay.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_phase2_realism.py, tests/test_wave2_fixes.py
+- `Position` (core/models.py) -> daemon.py, dashboard/static/dashboard.js, execution/paper_brain.py, execution/position_book.py, execution/risk_gate.py, feed/market_flow.py, tests/test_ai_studio_upgrades.py, tests/test_crypto_desk.py, tests/test_poison_guards.py, tests/test_risk_gate_hardening.py, tests/test_wave1_fixes.py
+- `PositionBook` (execution/position_book.py) -> daemon.py, execution/rejected.py, replay.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_phase2_realism.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `RESEARCH_DIR` (research/run_inverted_pyramid_v3_mega.py) -> research/fetch_delta_top20_and_audit_api.py, research/run_inverted_pyramid_v2.py
+- `RES_DIR` (research/run_naked_truth_audit.py) -> research/dissect_all11_microstructure.py, research/fetch_all11_complete_audit.py, research/run_all11_sniper_sweep.py
+- `RISK_PER_TRADE_INR` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `ROOT_DIR` (tests/test_dag.py) -> backtest_delta.py, config.py, core/quant_digest.py, daemon.py, dashboard/app.py, run_desk.py, run_governor.py, run_research_lab.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_phase2_realism.py, tests/test_risk_gate_hardening.py, tests/test_ui_authority_refactor.py
+- `ROUTE:/api/analytics/edge` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/boot` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/control/flatten` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/control/halt` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/control/restart` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/digest/generate` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/digest/latest` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/gate-funnel` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/logs` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/mirror/sync-wallet` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/mirror/toggle` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/plugins/reconcile` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/state` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/stream` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/trade/{trade_id}` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `ROUTE:/api/trades.csv` (dashboard/app.py) -> dashboard/static/index.html
+- `ROUTE:/api/trades/summary` (dashboard/app.py) -> dashboard/static/dashboard.js
+- `RecentExitContext` (strategy/thesis_arbitrator.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `RejectedBook` (execution/rejected.py) -> daemon.py, tests/test_rejected_research.py
+- `RiskGate` (execution/risk_gate.py) -> daemon.py, execution/rejected.py, replay.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_poison_guards.py, tests/test_rejected_research.py, tests/test_risk_gate_hardening.py, tests/test_wave1_fixes.py
+- `S` (research/run_inverted_pyramid_v3_mega.py) -> research/run_all11_sniper_sweep.py, research/run_naked_truth_audit.py
+- `S0` (research/run_naked_truth_audit.py) -> research/run_all11_sniper_sweep.py
+- `Settings` (config.py) -> daemon.py, dashboard/static/dashboard.js, dashboard/static/index.html, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_ml_meta_and_upgrades.py, tests/test_paper_allocation.py, tests/test_run_desk_restart.py, tests/test_wave1_fixes.py
+- `Signal` (core/models.py) -> backtest_delta.py, daemon.py, dashboard/static/dashboard.js, execution/paper_broker.py, execution/position_book.py, execution/rejected.py, execution/risk_gate.py, strategy/base.py, strategy/plugins/_engines.py, tests/_factories.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_paper_allocation.py, tests/test_phase2_realism.py, tests/test_poison_guards.py, tests/test_rejected_research.py, tests/test_risk_gate_hardening.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `StateIntegrityError` (ml_meta_filter.py) -> tests/test_ml_meta_and_upgrades.py, tests/test_wave1_fixes.py
+- `Strategy` (strategy/base.py) -> dashboard/static/dashboard.js, dashboard/static/index.html, strategy/loader.py
+- `StrategyManifest` (strategy/manifest.py) -> strategy/loader.py
+- `StrategyRegistry` (strategy/base.py) -> daemon.py, replay.py, strategy/loader.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `T0` (research/run_naked_truth_audit.py) -> research/run_all11_sniper_sweep.py, research/run_inverted_pyramid_v3_mega.py
+- `Tick` (core/models.py) -> daemon.py, dashboard/static/dashboard.js, feature_bridge.py, feed/bar_builder.py, feed/delta_ws.py, feed/market_recorder.py, replay.py, strategy/base.py, strategy/plugins/_engines.py, tests/test_audit_regressions.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py, tests/test_paper_allocation.py, tests/test_rejected_research.py, tests/test_wave1_fixes.py, tests/test_wave2_fixes.py
+- `Trade` (core/models.py) -> daemon.py, dashboard/static/dashboard.js, dashboard/static/index.html, execution/position_book.py
+- `_MEAN_REVERSION_VETO_SET` (strategy/staged_trade_manager.py) -> strategy/thesis_arbitrator.py
+- `_boom` (tests/test_wave1_fixes.py) -> tests/test_crypto_desk.py
+- `_compute_funding_telemetry` (dashboard/app.py) -> tests/test_crypto_desk.py
+- `_effective_fallback_slippage_bps` (execution/paper_broker.py) -> tests/test_wave2_fixes.py
+- `_enrich_position_metrics` (dashboard/app.py) -> tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_ui_authority_refactor.py
+- `_format_toml_value` (dashboard/app.py) -> tests/test_audit_regressions.py
+- `_is_desk_worker_pid` (run_desk.py) -> tests/test_hyper_mode.py
+- `_parse_float` (feed/delta_resolver.py) -> tests/test_audit_regressions.py
+- `_parse_int` (feed/delta_resolver.py) -> tests/test_audit_regressions.py
+- `_scan_code_mtimes` (dashboard/app.py) -> tests/test_wave2_fixes.py
+- `_scan_ops_health` (core/quant_digest.py) -> tests/test_crypto_desk.py
+- `_spec` (tests/test_wave2_fixes.py) -> tests/test_ai_studio_upgrades.py
+- `acquire_exclusive_lock` (core/utils.py) -> daemon.py, run_desk.py
+- `allocation_factor` (core/desk_research.py) -> tests/test_rejected_research.py
+- `analyze_market_regime` (strategy/staged_trade_manager.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `apply_regime_profit_floor` (execution/position_book.py) -> tests/test_ai_studio_upgrades.py
+- `arbitrate_bar_candidates` (strategy/thesis_arbitrator.py) -> daemon.py, tests/test_ai_studio_upgrades.py, tests/test_paper_allocation.py
+- `atomic_replace_via_temp` (core/utils.py) -> dashboard/app.py, feed/market_recorder.py
+- `atomic_write_bytes` (core/utils.py) -> ml_meta_filter.py
+- `atomic_write_text` (core/utils.py) -> core/quant_digest.py, execution/governor.py, feed/delta_resolver.py
+- `atr_value` (strategy/plugins/_helpers.py) -> backtest_delta.py, daemon.py, strategy/plugins/_engines.py
+- `bollinger_bandwidth` (strategy/plugins/_helpers.py) -> strategy/plugins/_engines.py
+- `btc_mirror_order_kwargs` (tests/_factories.py) -> tests/test_audit_regressions.py, tests/test_crypto_desk.py
+- `build_cross_asset_context` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `build_quant_decision_report` (core/quant_decisions.py) -> core/desk_research.py, tests/test_ai_studio_upgrades.py
+- `build_segment_scorecard` (core/quant_digest.py) -> tests/test_hyper_mode.py
+- `calculate_delta_charges` (execution/paper_broker.py) -> backtest_delta.py, daemon.py, execution/paper_brain.py, tests/test_crypto_desk.py, tests/test_ml_meta_and_upgrades.py, tests/test_poison_guards.py
+- `check_open_thesis_conflict` (strategy/thesis_arbitrator.py) -> tests/test_ai_studio_upgrades.py
+- `classify_archetype_family` (strategy/thesis_arbitrator.py) -> daemon.py, tests/test_ai_studio_upgrades.py, tests/test_desk_sync.py
+- `close` (core/store.py) -> dashboard/static/dashboard.js, dashboard/static/index.html, research/dissect_all11_microstructure.py, research/prewarm_ml_meta.py, tests/test_desk_sync.py
+- `closed_bars` (feature_bridge.py) -> ml_meta_filter.py
+- `compute_atr` (research/run_naked_truth_audit.py) -> research/run_all11_sniper_sweep.py
+- `compute_bayesian_plan` (execution/paper_brain.py) -> tests/test_ai_studio_upgrades.py
+- `compute_funding_payment_inr` (execution/paper_broker.py) -> backtest_delta.py, execution/position_book.py, tests/test_crypto_desk.py
+- `compute_isolated_margin_pct` (core/utils.py) -> daemon.py, dashboard/app.py, execution/position_book.py, execution/risk_gate.py, tests/test_crypto_desk.py
+- `compute_liquidation_price` (execution/paper_broker.py) -> execution/position_book.py, tests/test_phase2_realism.py, tests/test_poison_guards.py
+- `compute_regime_profit_retention_ratio` (strategy/staged_trade_manager.py) -> tests/test_ai_studio_upgrades.py
+- `compute_runner_scale_limit` (feed/market_flow.py) -> tests/test_ai_studio_upgrades.py
+- `compute_vda_tds_inr` (execution/paper_broker.py) -> execution/position_book.py, tests/test_ml_meta_and_upgrades.py, tests/test_phase2_realism.py
+- `configured` (execution/delta_live_mirror.py) -> dashboard/static/dashboard.js
+- `connect` (core/store.py) -> dashboard/static/dashboard.js
+- `connected` (feed/delta_ws.py) -> dashboard/static/dashboard.js
+- `create_app` (dashboard/app.py) -> run_desk.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_rejected_research.py, tests/test_ui_authority_refactor.py, tests/test_wave1_fixes.py
+- `daily_loss_limit_inr` (execution/risk_gate.py) -> dashboard/static/dashboard.js
+- `daily_realized_pnl` (execution/risk_gate.py) -> dashboard/static/dashboard.js
+- `deserialize_condor_state` (execution/iron_condor.py) -> daemon.py
+- `desk` (tests/test_paper_allocation.py) -> dashboard/static/dashboard.js, dashboard/static/index.html, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_rejected_research.py
+- `donchian_channel` (strategy/plugins/_helpers.py) -> strategy/plugins/_engines.py
+- `ema_series` (strategy/plugins/_helpers.py) -> backtest_delta.py, daemon.py, strategy/plugins/_engines.py
+- `evaluate_staged_position_management` (strategy/staged_trade_manager.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `expand_delta_frame` (feed/delta_ws.py) -> tests/test_crypto_desk.py
+- `fast_spearman` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `fetch_candles_range` (research/fetch_multitimeframe_and_oi.py) -> research/fetch_all11_complete_audit.py
+- `field` (feed/delta_ws.py) -> execution/iron_condor.py, ml_meta_filter.py, strategy/staged_trade_manager.py, strategy/thesis_arbitrator.py
+- `from_epoch_ms` (core/clock.py) -> core/quant_digest.py, dashboard/app.py
+- `generate_24h_digest` (core/quant_digest.py) -> daemon.py, dashboard/app.py
+- `human_gate_reason` (core/quant_digest.py) -> dashboard/app.py
+- `human_strategy_name` (core/quant_digest.py) -> dashboard/app.py
+- `index` (dashboard/app.py) -> dashboard/static/dashboard.js, feed/delta_ws.py
+- `is_live_market_hours` (core/clock.py) -> tests/test_crypto_desk.py
+- `is_market_session_window` (core/clock.py) -> tests/test_crypto_desk.py
+- `is_runner_archetype` (strategy/staged_trade_manager.py) -> tests/test_desk_sync.py
+- `last_data_ts_ms` (feed/delta_ws.py) -> dashboard/static/dashboard.js
+- `latest_digest_meta` (core/quant_digest.py) -> daemon.py, dashboard/app.py
+- `list_digests` (core/quant_digest.py) -> dashboard/app.py
+- `load_digest` (core/quant_digest.py) -> dashboard/app.py
+- `load_manifest_toml` (strategy/manifest.py) -> dashboard/app.py, strategy/loader.py, tests/test_bangon_portfolio.py
+- `load_settings` (config.py) -> daemon.py, run_desk.py, run_governor.py, run_research_lab.py
+- `main` (research/run_naked_truth_audit.py) -> backtest_delta.py, dashboard/static/dashboard.js, dashboard/static/index.html, research/dissect_all11_microstructure.py, research/fetch_all11_complete_audit.py, research/fetch_delta_top20_and_audit_api.py, research/fetch_multitimeframe_and_oi.py, research/prewarm_ml_meta.py, research/run_all11_sniper_sweep.py, research/run_inverted_pyramid_v2.py, research/run_inverted_pyramid_v3_mega.py
+- `make_btc_signal` (tests/_factories.py) -> tests/test_crypto_desk.py, tests/test_poison_guards.py
+- `make_candle` (tests/_factories.py) -> tests/test_bangon_portfolio.py, tests/test_ml_meta_and_upgrades.py
+- `make_perp_spec` (tests/_factories.py) -> tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_bangon_portfolio.py, tests/test_crypto_desk.py
+- `mark` (execution/rejected.py) -> dashboard/static/dashboard.js, execution/paper_brain.py, research/dissect_all11_microstructure.py, research/fetch_all11_complete_audit.py, research/prewarm_ml_meta.py, tests/test_bangon_portfolio.py
+- `norm_cdf` (research/run_inverted_pyramid_v3_mega.py) -> research/run_inverted_pyramid_v2.py
+- `now_ist` (core/clock.py) -> dashboard/app.py
+- `now_ms` (core/clock.py) -> core/quant_digest.py, daemon.py, dashboard/app.py, execution/delta_live_mirror.py, execution/iron_condor.py, feed/delta_ws.py, strategy/thesis_arbitrator.py, tests/test_audit_regressions.py, tests/test_crypto_desk.py, tests/test_desk_sync.py, tests/test_paper_allocation.py, tests/test_phase2_realism.py, tests/test_rejected_research.py, tests/test_risk_gate_hardening.py, tests/test_ui_authority_refactor.py, tests/test_wave2_fixes.py
+- `now_utc` (core/clock.py) -> core/quant_digest.py, daemon.py, dashboard/app.py
+- `open_risk_cap_inr` (execution/risk_gate.py) -> dashboard/static/dashboard.js
+- `parse_delta_message` (feed/delta_ws.py) -> daemon.py, tests/test_crypto_desk.py, tests/test_wave2_fixes.py
+- `parse_delta_option_ticker` (execution/iron_condor.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `parse_delta_trade_print` (feed/delta_ws.py) -> tests/test_ai_studio_upgrades.py
+- `parse_option_contract_parts` (execution/position_book.py) -> tests/test_wave1_fixes.py
+- `plan` (execution/paper_brain.py) -> execution/iron_condor.py, execution/rejected.py, tests/test_ai_studio_upgrades.py
+- `position_outcomes` (core/quant_decisions.py) -> core/desk_research.py, daemon.py, dashboard/app.py, tests/test_desk_sync.py
+- `query` (core/store.py) -> dashboard/static/dashboard.js
+- `reconcile` (strategy/loader.py) -> dashboard/static/dashboard.js
+- `records` (strategy/loader.py) -> dashboard/static/dashboard.js
+- `reg` (research/run_inverted_pyramid_v3_mega.py) -> execution/position_book.py, research/run_inverted_pyramid_v2.py, strategy/staged_trade_manager.py, tests/test_wave2_fixes.py
+- `replay_position_profit_lock` (execution/paper_brain.py) -> tests/test_ai_studio_upgrades.py, tests/test_wave2_fixes.py
+- `replay_recorded_day` (replay.py) -> tests/test_crypto_desk.py
+- `resample_ohlcv` (research/run_naked_truth_audit.py) -> research/run_all11_sniper_sweep.py
+- `research_lines` (core/desk_research.py) -> core/quant_digest.py
+- `research_report` (core/desk_research.py) -> daemon.py, tests/test_rejected_research.py
+- `resolve_decision_price` (feed/market_flow.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `resolver` (tests/test_wave2_fixes.py) -> backtest_delta.py, replay.py, tests/test_crypto_desk.py, tests/test_hyper_mode.py, tests/test_ml_meta_and_upgrades.py
+- `restart` (tests/test_crypto_desk.py) -> dashboard/static/dashboard.js, dashboard/static/index.html
+- `resume` (core/desk_backup.py) -> dashboard/static/dashboard.js
+- `rolling_capital` (execution/risk_gate.py) -> dashboard/static/dashboard.js
+- `rsi_value` (strategy/plugins/_helpers.py) -> strategy/plugins/_engines.py, tests/test_crypto_desk.py
+- `run` (feed/delta_ws.py) -> execution/governor.py
+- `run_perp_backtest_numba` (research/sniper_backtest_engine.py) -> research/run_all11_sniper_sweep.py, research/test_sniper_audit.py
+- `run_perp_backtest_with_hidden_bug` (research/sniper_backtest_engine.py) -> research/test_sniper_audit.py
+- `score_and_filter_entry_signal` (strategy/staged_trade_manager.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `seconds_until_next_utc_rollover` (core/quant_digest.py) -> daemon.py
+- `serialize_condor_state` (execution/iron_condor.py) -> daemon.py
+- `sign_delta_request` (execution/delta_live_mirror.py) -> tests/test_audit_regressions.py, tests/test_crypto_desk.py
+- `snapshot` (feed/market_flow.py) -> daemon.py, dashboard/static/dashboard.js, strategy/base.py, strategy/plugins/_engines.py
+- `status` (execution/delta_live_mirror.py) -> daemon.py, dashboard/static/dashboard.js, dashboard/static/index.html, execution/iron_condor.py, tests/test_crypto_desk.py
+- `step_iron_condors` (execution/iron_condor.py) -> daemon.py, tests/test_ai_studio_upgrades.py
+- `stop` (feed/delta_ws.py) -> backtest_delta.py, core/quant_digest.py, dashboard/app.py, dashboard/static/dashboard.js, research/run_inverted_pyramid_v2.py, research/run_inverted_pyramid_v3_mega.py, tests/test_desk_sync.py
+- `strategy_archetype` (strategy/staged_trade_manager.py) -> daemon.py, tests/test_desk_sync.py
+- `strategy_id` (strategy/base.py) -> core/quant_digest.py, daemon.py, dashboard/app.py, dashboard/static/dashboard.js, execution/delta_live_mirror.py, execution/governor.py, execution/paper_brain.py, execution/position_book.py, execution/risk_gate.py, strategy/plugins/_engines.py, strategy/staged_trade_manager.py, tests/_factories.py, tests/test_ai_studio_upgrades.py, tests/test_audit_regressions.py, tests/test_risk_gate_hardening.py
+- `summary` (execution/paper_brain.py) -> core/quant_decisions.py, dashboard/static/dashboard.js, dashboard/static/index.html, replay_brain.py, research/prewarm_ml_meta.py, run_research_lab.py, tests/test_ui_authority_refactor.py
+- `sweep_orderbook` (execution/paper_broker.py) -> tests/test_poison_guards.py, tests/test_wave2_fixes.py
+- `timeframes_sec` (feed/bar_builder.py) -> dashboard/static/dashboard.js, feature_bridge.py
+- `usable_capital` (execution/risk_gate.py) -> dashboard/static/dashboard.js
+- `utc_day_iso` (core/clock.py) -> daemon.py, dashboard/app.py, execution/risk_gate.py
+- `validate_manifest` (strategy/manifest.py) -> strategy/loader.py
+- `vwap_and_std` (strategy/plugins/_helpers.py) -> strategy/plugins/_engines.py, tests/test_crypto_desk.py

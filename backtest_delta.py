@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import ssl
 import time
 import tomllib
@@ -48,6 +49,7 @@ from strategy.plugins._engines import (
 )
 from strategy.plugins._helpers import atr_value, ema_series
 
+logger = logging.getLogger(__name__)
 CACHE_DIR = ROOT_DIR / "cache" / "backtest_candles"
 
 ENGINE_MAP: dict[str, type[Any]] = {
@@ -71,7 +73,6 @@ ENGINE_MAP: dict[str, type[Any]] = {
     "btc_fut_trend_breakout": FuturesTrendBreakoutStrategy,
     "btc_fut_vwap_reversion": FuturesVWAPMeanReversionStrategy,
     "btc_opt_gamma_squeeze": OptionsSqueezeBreakoutStrategy,
-    "btc_opt_momentum": OptionsDirectionalMomentumStrategy,
     "btc_opt_trend_breakout": OptionsTrendBreakoutStrategy,
     "eth_fut_trend_breakout": FuturesTrendBreakoutStrategy,
     "eth_fut_vwap_reversion": FuturesTrendPullbackStrategy,
@@ -140,6 +141,177 @@ def fetch_paginated_candles(symbol: str, res: str, days: int = 140) -> list[dict
     return out
 
 
+def _build_1h_regime_map(
+    raw_h: list[dict[str, Any]],
+    instrument_key: str,
+    underlying: str,
+) -> dict[int, tuple[float, float]]:
+    out: dict[int, tuple[float, float]] = {}
+    closes: list[float] = []
+    candles_h: list[Candle] = []
+    for r in raw_h:
+        o_h, h_h, l_h, c_h = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+        v_h = int(float(r.get("volume") or 0))
+        if underlying in {"XAUT", "SLVON", "CRUDE"} and o_h == h_h == l_h == c_h and v_h <= 0:
+            continue
+        c = Candle(instrument_key, 3600, int(r["time"]) * 1000, o_h, h_h, l_h, c_h, v_h)
+        candles_h.append(c)
+        closes.append(c.close)
+        if len(closes) >= 25 and c.close > 0:
+            ef = ema_series(closes[-60:], 9)
+            es = ema_series(closes[-60:], 21)
+            atr = atr_value(candles_h[-60:], 14)
+            out[int(r["time"])] = ((ef - es) / c.close, atr / c.close)
+    return out
+
+
+def _evaluate_bar_stop_and_target(
+    pos: dict[str, Any],
+    h: float,
+    l_px: float,
+    c_px: float,
+) -> tuple[str, float]:
+    is_buy = pos["side"] == "BUY"
+    entry = pos["entry"]
+    stop = pos["stop"]
+    target = pos["target"]
+    hw = pos["hw"]
+    ep = pos["ep"]
+    if (l_px <= stop) if is_buy else (h >= stop):
+        return ("TRAIL_SL" if pos["trail"] else "STOP_LOSS"), stop
+
+    fav_extreme = h if is_buy else l_px
+    if (fav_extreme > hw) if is_buy else (fav_extreme < hw):
+        hw = fav_extreme
+        pos["hw"] = hw
+    mfe = ((hw - entry) / entry) if is_buy else ((entry - hw) / entry)
+    if mfe >= (1.20 * ep.sl_pct):
+        be = entry * (1.0015 if is_buy else 0.9985)
+        if (be > stop) if is_buy else (be < stop):
+            stop = be
+            pos["stop"] = stop
+    if ep.trail_activate_pct and ep.trail_step_pct and mfe >= ep.trail_activate_pct:
+        pos["trail"] = True
+        tr_stop = hw * (1.0 - ep.trail_step_pct if is_buy else 1.0 + ep.trail_step_pct)
+        if (tr_stop > stop) if is_buy else (tr_stop < stop):
+            stop = tr_stop
+            pos["stop"] = stop
+        if (c_px <= stop) if is_buy else (c_px >= stop):
+            return "TRAIL_SL", stop
+    if (h >= target) if is_buy else (l_px <= target):
+        return "TARGET", target
+    return "", c_px
+
+
+def _step_open_backtest_pos(
+    pos: dict[str, Any],
+    *,
+    idx: int,
+    ts_sec: int,
+    ts_ms: int,
+    h: float,
+    l_px: float,
+    c_px: float,
+    funding_map: dict[int, float],
+    last_funding_slot: str,
+    spec: Any,
+    slippage_bps: float,
+    usd_inr: float,
+) -> tuple[dict[str, Any] | None, str]:
+    dt_utc = datetime.fromtimestamp(ts_sec, tz=UTC)
+    if dt_utc.hour in (0, 8, 16) and dt_utc.minute == 0:
+        slot = f"{dt_utc.date().isoformat()}_{dt_utc.hour}"
+        if slot != last_funding_slot:
+            last_funding_slot = slot
+            fr = funding_map.get((ts_sec // 3600) * 3600, 0.0001)
+            notional_inr = c_px * pos["qty"] * spec.contract_value * usd_inr
+            pos["funding_acc"] += compute_funding_payment_inr(
+                notional_inr=notional_inr,
+                side=pos["side"],
+                funding_rate=fr,
+            )
+
+    hit_reason, exit_px = _evaluate_bar_stop_and_target(pos, h, l_px, c_px)
+    is_buy = pos["side"] == "BUY"
+    if not hit_reason:
+        held_min = (ts_ms - pos["open_ms"]) / 60_000.0
+        mtm_dir = (c_px - pos["entry"]) if is_buy else (pos["entry"] - c_px)
+        mfe_now = ((pos["hw"] - pos["entry"]) / pos["entry"]) if is_buy else ((pos["entry"] - pos["hw"]) / pos["entry"])
+        ep = pos["ep"]
+        if held_min >= ep.max_hold_min:
+            hit_reason, exit_px = "TIME_STOP", c_px
+        elif held_min >= (0.65 * ep.max_hold_min) and mfe_now < (0.25 * ep.sl_pct) and mtm_dir <= 0.0:
+            hit_reason, exit_px = "DEAD_SCRATCH", c_px
+
+    if not hit_reason:
+        return None, last_funding_slot
+
+    slip_mult = (1.0 - slippage_bps / 10_000.0) if is_buy else (1.0 + slippage_bps / 10_000.0)
+    fill_exit = exit_px * slip_mult
+    exit_chg = calculate_delta_charges(
+        spec=spec,
+        fill_price=fill_exit,
+        qty=pos["qty"],
+        usd_inr_rate=usd_inr,
+    ).total_charges_inr
+    diff = (fill_exit - pos["entry"]) if is_buy else (pos["entry"] - fill_exit)
+    gross = diff * pos["qty"] * spec.contract_value * usd_inr
+    total_chg = pos["entry_chg"] + exit_chg
+    trade = {
+        "idx": idx,
+        "ts_ms": ts_ms,
+        "net_pnl": gross - total_chg + pos["funding_acc"],
+        "gross_pnl": gross,
+        "charges": total_chg,
+        "funding": pos["funding_acc"],
+        "reason": hit_reason,
+        "hold_m": (ts_ms - pos["open_ms"]) / 60_000.0,
+        "side": pos["side"],
+    }
+    return trade, last_funding_slot
+
+
+def _signal_passes_backtest_filters(
+    sid: str,
+    u: str,
+    sig: Signal,
+    hr_bucket: int,
+    btc_1h: dict[int, tuple[float, float]],
+    u_1h: dict[int, tuple[float, float]],
+) -> bool:
+    if u in {"ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"} and "vwap_reversion" not in sid:
+        btc_stat = btc_1h.get(hr_bucket)
+        if btc_stat:
+            gap = btc_stat[0]
+            if (sig.direction == "BULL" and gap < -0.0025) or (sig.direction == "BEAR" and gap > 0.0025):
+                return False
+    if any(k in sid for k in ("trend_breakout", "vol_squeeze")):
+        u_stat = u_1h.get(hr_bucket)
+        if u_stat:
+            u_gap, u_atr = u_stat
+            if (sig.direction == "BULL" and u_gap < -0.0002) or (sig.direction == "BEAR" and u_gap > 0.0002):
+                return False
+            if "trend_breakout" in sid:
+                min_atr = 0.0002 if u in {"XAUT", "SLVON"} else 0.0004
+                if u_atr < min_atr:
+                    return False
+    return True
+
+
+def _backtest_trade_stats(sub: list[dict[str, Any]]) -> dict[str, Any]:
+    if not sub:
+        return {"n": 0, "wr": 0.0, "pf": 0.0, "net": 0.0, "chg": 0.0}
+    gw = sum(t["net_pnl"] for t in sub if t["net_pnl"] > 0)
+    gl = sum(abs(t["net_pnl"]) for t in sub if t["net_pnl"] <= 0)
+    return {
+        "n": len(sub),
+        "wr": round(sum(1 for t in sub if t["net_pnl"] > 0) / len(sub) * 100, 1),
+        "pf": round(gw / gl, 2) if gl > 0 else 99.0,
+        "net": round(sum(t["net_pnl"] for t in sub), 1),
+        "chg": round(sum(t["charges"] for t in sub), 1),
+    }
+
+
 def _eval_strategy_rows(
     toml_path: Path,
     bars_raw: list[dict[str, Any]],
@@ -179,28 +351,8 @@ def _eval_strategy_rows(
         **params,
     )
 
-    # Precompute 1h BTC and coin regime maps aligned to hour bucket
-    def _build_1h_map(raw_h: list[dict[str, Any]]) -> dict[int, tuple[float, float]]:
-        out: dict[int, tuple[float, float]] = {}
-        closes: list[float] = []
-        candles_h: list[Candle] = []
-        for r in raw_h:
-            o_h, h_h, l_h, c_h = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
-            v_h = int(float(r.get("volume") or 0))
-            if u in {"XAUT", "SLVON", "CRUDE"} and o_h == h_h == l_h == c_h and v_h <= 0:
-                continue
-            c = Candle(spec.instrument_key, 3600, int(r["time"]) * 1000, o_h, h_h, l_h, c_h, v_h)
-            candles_h.append(c)
-            closes.append(c.close)
-            if len(closes) >= 25 and c.close > 0:
-                ef = ema_series(closes[-60:], 9)
-                es = ema_series(closes[-60:], 21)
-                atr = atr_value(candles_h[-60:], 14)
-                out[int(r["time"])] = ((ef - es) / c.close, atr / c.close)
-        return out
-
-    u_1h = _build_1h_map(bars_1h_raw)
-    btc_1h = _build_1h_map(btc_1h_raw)
+    u_1h = _build_1h_regime_map(bars_1h_raw, spec.instrument_key, u)
+    btc_1h = _build_1h_regime_map(btc_1h_raw, spec.instrument_key, u)
 
     trades: list[dict[str, Any]] = []
     pos: dict[str, Any] | None = None
@@ -211,169 +363,34 @@ def _eval_strategy_rows(
     for idx, r in enumerate(bars_raw):
         ts_sec = int(r["time"])
         ts_ms = ts_sec * 1000
-        o = float(r["open"])
-        h = float(r["high"])
-        l_px = float(r["low"])
-        c_px = float(r["close"])
+        o, h, l_px, c_px = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
         if c_px <= 0.0:
             continue
 
-        # 1) Simulate open position exit pessimistically on [o, h, l_px, c_px]
         if pos is not None:
-            dt_utc = datetime.fromtimestamp(ts_sec, tz=UTC)
-            if dt_utc.hour in (0, 8, 16) and dt_utc.minute == 0:
-                slot = f"{dt_utc.date().isoformat()}_{dt_utc.hour}"
-                if slot != last_funding_slot:
-                    last_funding_slot = slot
-                    fr = funding_map.get((ts_sec // 3600) * 3600, 0.0001)
-                    notional_inr = c_px * pos["qty"] * spec.contract_value * usd_inr
-                    pos["funding_acc"] += compute_funding_payment_inr(
-                        notional_inr=notional_inr,
-                        side=pos["side"],
-                        funding_rate=fr,
-                    )
-
-            is_buy = pos["side"] == "BUY"
-            entry = pos["entry"]
-            stop = pos["stop"]
-            target = pos["target"]
-            hw = pos["hw"]
-            ep = pos["ep"]
-
-            # Pessimistic order: check adverse stop BEFORE advancing high-water or target!
-            hit_reason = ""
-            exit_px = c_px
-            if is_buy:
-                if l_px <= stop:
-                    hit_reason = "TRAIL_SL" if pos["trail"] else "STOP_LOSS"
-                    exit_px = stop
-                else:
-                    if h > hw:
-                        hw = h
-                        pos["hw"] = hw
-                    mfe = (hw - entry) / entry
-                    if mfe >= (1.20 * ep.sl_pct):
-                        be = entry * 1.0015
-                        if be > stop:
-                            stop = be
-                            pos["stop"] = stop
-                    if ep.trail_activate_pct and ep.trail_step_pct and mfe >= ep.trail_activate_pct:
-                        pos["trail"] = True
-                        tr_stop = hw * (1.0 - ep.trail_step_pct)
-                        if tr_stop > stop:
-                            stop = tr_stop
-                            pos["stop"] = stop
-                        # If close/pullback after peak hit new trail stop inside same wide bar
-                        if c_px <= stop:
-                            hit_reason = "TRAIL_SL"
-                            exit_px = stop
-                    if not hit_reason and h >= target:
-                        hit_reason = "TARGET"
-                        exit_px = target
-            else:
-                if h >= stop:
-                    hit_reason = "TRAIL_SL" if pos["trail"] else "STOP_LOSS"
-                    exit_px = stop
-                else:
-                    if l_px < hw:
-                        hw = l_px
-                        pos["hw"] = hw
-                    mfe = (entry - hw) / entry
-                    if mfe >= (1.20 * ep.sl_pct):
-                        be = entry * 0.9985
-                        if be < stop:
-                            stop = be
-                            pos["stop"] = stop
-                    if ep.trail_activate_pct and ep.trail_step_pct and mfe >= ep.trail_activate_pct:
-                        pos["trail"] = True
-                        tr_stop = hw * (1.0 + ep.trail_step_pct)
-                        if tr_stop < stop:
-                            stop = tr_stop
-                            pos["stop"] = stop
-                        if c_px >= stop:
-                            hit_reason = "TRAIL_SL"
-                            exit_px = stop
-                    if not hit_reason and l_px <= target:
-                        hit_reason = "TARGET"
-                        exit_px = target
-
-            if not hit_reason:
-                held_min = (ts_ms - pos["open_ms"]) / 60_000.0
-                mtm_dir = (c_px - entry) if is_buy else (entry - c_px)
-                mfe_now = ((hw - entry) / entry) if is_buy else ((entry - hw) / entry)
-                if held_min >= ep.max_hold_min:
-                    hit_reason = "TIME_STOP"
-                    exit_px = c_px
-                elif held_min >= (0.65 * ep.max_hold_min) and mfe_now < (0.25 * ep.sl_pct) and mtm_dir <= 0.0:
-                    hit_reason = "DEAD_SCRATCH"
-                    exit_px = c_px
-
-            if hit_reason:
-                slip_mult = (1.0 - slippage_bps / 10_000.0) if is_buy else (1.0 + slippage_bps / 10_000.0)
-                fill_exit = exit_px * slip_mult
-                exit_chg = calculate_delta_charges(
-                    spec=spec,
-                    fill_price=fill_exit,
-                    qty=pos["qty"],
-                    usd_inr_rate=usd_inr,
-                ).total_charges_inr
-                diff = (fill_exit - entry) if is_buy else (entry - fill_exit)
-                gross = diff * pos["qty"] * spec.contract_value * usd_inr
-                total_chg = pos["entry_chg"] + exit_chg
-                net = gross - total_chg + pos["funding_acc"]
-                trades.append(
-                    {
-                        "idx": idx,
-                        "ts_ms": ts_ms,
-                        "net_pnl": net,
-                        "gross_pnl": gross,
-                        "charges": total_chg,
-                        "funding": pos["funding_acc"],
-                        "reason": hit_reason,
-                        "hold_m": (ts_ms - pos["open_ms"]) / 60_000.0,
-                        "side": pos["side"],
-                    }
-                )
+            closed_tr, last_funding_slot = _step_open_backtest_pos(
+                pos,
+                idx=idx,
+                ts_sec=ts_sec,
+                ts_ms=ts_ms,
+                h=h,
+                l_px=l_px,
+                c_px=c_px,
+                funding_map=funding_map,
+                last_funding_slot=last_funding_slot,
+                spec=spec,
+                slippage_bps=slippage_bps,
+                usd_inr=usd_inr,
+            )
+            if closed_tr is not None:
+                trades.append(closed_tr)
                 pos = None
 
-        # 2) Feed strategy on bar close
-        hr_bucket = (ts_sec // 3600) * 3600 - 3600  # previous closed 1h bar (no lookahead!)
-        candle = Candle(
-            spec.instrument_key,
-            tf_sec,
-            ts_ms,
-            o,
-            h,
-            l_px,
-            c_px,
-            int(float(r.get("volume") or 0)),
-        )
-        fr_now = funding_map.get(hr_bucket, 0.0001)
-        strat._last_funding_rate = fr_now
+        hr_bucket = (ts_sec // 3600) * 3600 - 3600
+        candle = Candle(spec.instrument_key, tf_sec, ts_ms, o, h, l_px, c_px, int(float(r.get("volume") or 0)))
+        strat._last_funding_rate = funding_map.get(hr_bucket, 0.0001)
         sig: Signal | None = strat.on_candle(candle)
-        if sig is not None and pos is None:
-            # Apply live daemon filters
-            if u in {"ETH", "SOL", "XRP", "DOGE", "ZEC", "LTC", "AAVE"} and "vwap_reversion" not in sid:
-                btc_stat = btc_1h.get(hr_bucket)
-                if btc_stat:
-                    gap = btc_stat[0]
-                    if sig.direction == "BULL" and gap < -0.0025:
-                        continue
-                    if sig.direction == "BEAR" and gap > 0.0025:
-                        continue
-            if any(k in sid for k in ("trend_breakout", "vol_squeeze")):
-                u_stat = u_1h.get(hr_bucket)
-                if u_stat:
-                    u_gap, u_atr = u_stat
-                    if sig.direction == "BULL" and u_gap < -0.0002:
-                        continue
-                    if sig.direction == "BEAR" and u_gap > 0.0002:
-                        continue
-                    if "trend_breakout" in sid:
-                        min_atr = 0.0002 if u in {"XAUT", "SLVON"} else 0.0004
-                        if u_atr < min_atr:
-                            continue
-
+        if sig is not None and pos is None and _signal_passes_backtest_filters(sid, u, sig, hr_bucket, btc_1h, u_1h):
             sig_ep = sig.exit_plan or ep
             is_buy = sig.side == "BUY"
             slip_mult = (1.0 + slippage_bps / 10_000.0) if is_buy else (1.0 - slippage_bps / 10_000.0)
@@ -387,14 +404,12 @@ def _eval_strategy_rows(
                 qty=qty,
                 usd_inr_rate=usd_inr,
             ).total_charges_inr
-            stop_px = entry_px * (1.0 - sig_ep.sl_pct) if is_buy else entry_px * (1.0 + sig_ep.sl_pct)
-            tgt_px = entry_px * (1.0 + sig_ep.target_pct) if is_buy else entry_px * (1.0 - sig_ep.target_pct)
             pos = {
                 "side": sig.side,
                 "qty": qty,
                 "entry": entry_px,
-                "stop": stop_px,
-                "target": tgt_px,
+                "stop": entry_px * (1.0 - sig_ep.sl_pct) if is_buy else entry_px * (1.0 + sig_ep.sl_pct),
+                "target": entry_px * (1.0 + sig_ep.target_pct) if is_buy else entry_px * (1.0 - sig_ep.target_pct),
                 "hw": entry_px,
                 "trail": False,
                 "open_ms": ts_ms,
@@ -404,36 +419,19 @@ def _eval_strategy_rows(
             }
 
     split_idx = int(len(bars_raw) * 0.60)
-    def _stats(sub: list[dict[str, Any]]) -> dict[str, Any]:
-        if not sub:
-            return {"n": 0, "wr": 0.0, "pf": 0.0, "net": 0.0, "chg": 0.0}
-        gw = sum(t["net_pnl"] for t in sub if t["net_pnl"] > 0)
-        gl = sum(abs(t["net_pnl"]) for t in sub if t["net_pnl"] <= 0)
-        pf = round(gw / gl, 2) if gl > 0 else 99.0
-        wr = round(sum(1 for t in sub if t["net_pnl"] > 0) / len(sub) * 100, 1)
-        return {
-            "n": len(sub),
-            "wr": wr,
-            "pf": pf,
-            "net": round(sum(t["net_pnl"] for t in sub), 1),
-            "chg": round(sum(t["charges"] for t in sub), 1),
-        }
-
     reasons: dict[str, int] = {}
     for t in trades:
         reasons[t["reason"]] = reasons.get(t["reason"], 0) + 1
-    longs = _stats([t for t in trades if t["side"] == "BUY"])
-    shorts = _stats([t for t in trades if t["side"] == "SELL"])
     return {
         "strategy_id": sid,
         "underlying": u,
         "days": round((int(bars_raw[-1]["time"]) - int(bars_raw[0]["time"])) / 86400.0, 1) if bars_raw else 0.0,
-        "all": _stats(trades),
-        "is_60": _stats([t for t in trades if t["idx"] < split_idx]),
-        "oos_40": _stats([t for t in trades if t["idx"] >= split_idx]),
+        "all": _backtest_trade_stats(trades),
+        "is_60": _backtest_trade_stats([t for t in trades if t["idx"] < split_idx]),
+        "oos_40": _backtest_trade_stats([t for t in trades if t["idx"] >= split_idx]),
         "reasons": reasons,
-        "long": longs,
-        "short": shorts,
+        "long": _backtest_trade_stats([t for t in trades if t["side"] == "BUY"]),
+        "short": _backtest_trade_stats([t for t in trades if t["side"] == "SELL"]),
     }
 
 
@@ -441,8 +439,8 @@ def main() -> None:
     resolver = DeltaProductResolver()
     try:
         resolver.refresh_from_api()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Delta REST refresh failed; using fallback specs: %s", exc)
 
     print("Downloading/loading multi-month Delta REST history...")
     cache_bars: dict[tuple[str, str], list[dict[str, Any]]] = {}

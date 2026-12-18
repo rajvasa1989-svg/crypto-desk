@@ -8,7 +8,6 @@ import logging
 import math
 import os
 import pickle
-import tempfile
 import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -25,6 +24,7 @@ from river import drift as river_drift
 from river import forest as river_forest
 
 from core.models import Candle
+from core.utils import atomic_write_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -314,8 +314,8 @@ class MLMetaFilter:
                     p_arf = float(p_dict.get(1, p_dict.get(True, 0.5)))
                     probs.append(max(0.01, min(0.99, p_arf)))
                     weights.append(0.55 if st.lgbm is not None else 1.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("River ARF prediction failed for %s: %s", st.symbol, exc)
 
         # 2) LightGBM per-symbol offline base probability
         if st.lgbm is not None and st.feature_names:
@@ -327,8 +327,8 @@ class MLMetaFilter:
                     p_lgb = float(st.lgbm.predict(row)[0])
                 probs.append(max(0.01, min(0.99, p_lgb)))
                 weights.append(0.45)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("LightGBM prediction failed for %s: %s", st.symbol, exc)
 
         if not probs:
             # Cold-start neutral prior modulated mildly by Chronos R:R
@@ -558,19 +558,7 @@ class MLMetaFilter:
         digest = hmac.new(hmac_key, payload, hashlib.sha256).digest()
         blob = STATE_FILE_MAGIC + digest + payload
 
-        fd, tmp_name = tempfile.mkstemp(prefix=".ml_state_", suffix=".tmp", dir=str(target.parent))
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(blob)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, target)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_write_bytes(target, blob)
         return target
 
     def load_state(self, path: Path | str | None = None) -> bool:
@@ -588,7 +576,7 @@ class MLMetaFilter:
         expected_digest = hmac.new(hmac_key, payload, hashlib.sha256).digest()
         if not hmac.compare_digest(stored_digest, expected_digest):
             raise StateIntegrityError("ML state HMAC-SHA256 verification failed")
-        obj = pickle.loads(payload)
+        obj = pickle.loads(payload)  # noqa: S301  # payload verified via HMAC-SHA256 above
         if not isinstance(obj, dict) or "models" not in obj:
             raise StateIntegrityError("ML state payload schema invalid")
         with self._lock:

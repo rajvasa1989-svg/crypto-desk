@@ -1,0 +1,9 @@
+# uv venv --python 3.12 research/.venv-checkmate
+# uv pip install --python research/.venv-checkmate/bin/python -r requirements-checkmate.txt
+joblib==1.6.0
+scikit-learn==1.6.1
+catboost==1.2.10
+lightgbm==4.7.0
+pandas==3.1.2
+pyarrow==26.0.1
+numpy==2.5.5

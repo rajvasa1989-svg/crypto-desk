@@ -29,7 +29,6 @@ class EventBus:
 
     def __init__(self, *, max_errors: int = 500) -> None:
         self._subscribers: dict[str, list[EventHandler]] = defaultdict(list)
-        self._counts: dict[str, int] = defaultdict(int)
         self.handler_errors: deque[tuple[str, str]] = deque(maxlen=max(1, int(max_errors)))
 
     def subscribe(self, topic: str, handler: EventHandler) -> Callable[[], None]:
@@ -46,7 +45,6 @@ class EventBus:
     def publish(self, topic: str, payload: Any, *, ts_ms: int = 0) -> int:
         """Publish an event to matching subscribers; returns count of successful deliveries."""
         event = BusEvent(topic=topic, payload=payload, ts_ms=ts_ms)
-        self._counts[topic] += 1
         delivered = 0
         targets = [*self._subscribers.get(topic, ()), *self._subscribers.get("*", ())]
         for handler in targets:
@@ -60,7 +58,6 @@ class EventBus:
 
     async def publish_async(self, topic: str, payload: Any) -> int:
         """Async publish delivering raw `payload` to async or sync subscribers."""
-        self._counts[topic] += 1
         delivered = 0
         targets = [*self._subscribers.get(topic, ()), *self._subscribers.get("*", ())]
         for handler in targets:
@@ -73,8 +70,3 @@ class EventBus:
                 logger.exception("EventBus async handler failed on topic=%s", topic)
                 self.handler_errors.append((topic, str(exc)))
         return delivered
-
-    def published_count(self, topic: str | None = None) -> int:
-        if topic is None:
-            return sum(self._counts.values())
-        return self._counts.get(topic, 0)

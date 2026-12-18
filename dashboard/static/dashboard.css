@@ -57,17 +57,22 @@ html, body {
 .warn { color: var(--amber); }
 .muted { color: var(--text-muted); }
 
-/* Topbar */
-.topbar {
+/* Sticky Header (Topbar + Tabbar pinned) */
+.sticky-header {
   position: sticky;
   top: 0;
   z-index: 40;
+  background: var(--surface-1);
+}
+
+/* Topbar */
+.topbar {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
   padding: 10px 20px;
-  background: rgba(9, 10, 13, 0.88);
+  background: var(--surface-1);
   border-bottom: 1px solid var(--border);
 }
 .topbar-left {
@@ -294,7 +299,7 @@ html, body {
   padding: 14px 16px;
   margin-bottom: 16px;
   overflow: hidden;
-  scroll-margin-top: 124px;
+  scroll-margin-top: 164px;
 }
 .card::before {
   content: "";

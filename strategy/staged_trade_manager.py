@@ -41,6 +41,8 @@ MEAN_REVERSION_ARCHETYPES = frozenset(
         "opt_iron_condor_24h",
         "climax_spike_fade",
         "basis_snapback",
+        "basis_clv",
+        "basis_spot",
     }
 )
 
@@ -51,8 +53,6 @@ _BREAKOUT_MOMENTUM_SET = frozenset(
         "oi_momentum",
         "oi_leverage_momentum",
         "cx_eth_btc_mom",
-        "basis_clv",
-        "basis_spot",
         "opt_trend_breakout",
         "opt_momentum",
         "monday_lowvol_trap",
@@ -69,6 +69,8 @@ _MEAN_REVERSION_VETO_SET = frozenset(
         "squeeze_funding_clv",
         "climax_spike_fade",
         "basis_snapback",
+        "basis_clv",
+        "basis_spot",
         "liq_flush_springboard",
     }
 )
@@ -370,21 +372,12 @@ def analyze_market_regime(
     )
 
 
-def score_and_filter_entry_signal(
-    archetype: str,
+def _check_entry_regime_veto(
+    arch: str,
     side: str,
-    underlying: str,
+    opp: str,
     regime: MarketRegimeSnapshot,
-    btc_bias: str = "NEUTRAL",
-    funding_rate: float = 0.0,
-) -> DynamicSetupScore:
-    """Apply hard counter-regime vetoes and output a calibrated dynamic confidence (0.54..0.96)."""
-    arch = (archetype or "").strip().lower()
-    s = side.upper()
-    direction = "BULL" if s == "BUY" else "BEAR"
-    opp = "BEAR" if s == "BUY" else "BULL"
-    factors: list[str] = []
-
+) -> DynamicSetupScore | None:
     if arch in _BREAKOUT_MOMENTUM_SET:
         if (
             regime.regime == "CHOP_MEAN_REVERTING"
@@ -398,28 +391,25 @@ def score_and_filter_entry_signal(
                 veto_reason=f"REGIME_VETO_DEAD_CHOP:ADX={regime.adx}:ER={regime.efficiency_ratio}",
             )
         if regime.regime == "PARABOLIC_CLIMAX" and (
-            (s == "BUY" and regime.rsi >= 82.0 and regime.bb_zscore >= 2.7)
-            or (s == "SELL" and regime.rsi <= 18.0 and regime.bb_zscore <= -2.7)
+            (side == "BUY" and regime.rsi >= 82.0 and regime.bb_zscore >= 2.7)
+            or (side == "SELL" and regime.rsi <= 18.0 and regime.bb_zscore <= -2.7)
         ):
             return DynamicSetupScore(
                 approved=False,
                 confidence=0.0,
                 veto_reason=f"REGIME_VETO_CLIMAX_EXHAUSTION:RSI={regime.rsi}:Z={regime.bb_zscore}",
             )
-
-    if arch in _MEAN_REVERSION_VETO_SET:
-        if (
-            regime.regime == "TRENDING_EXPANSION"
-            and regime.adx >= 30.0
-            and regime.efficiency_ratio >= 0.50
-            and regime.bias == opp
-        ):
-            return DynamicSetupScore(
-                approved=False,
-                confidence=0.0,
-                veto_reason=f"REGIME_VETO_FREIGHT_TRAIN:ADX={regime.adx}:ER={regime.efficiency_ratio}",
-            )
-
+    if arch in _MEAN_REVERSION_VETO_SET and (
+        regime.regime == "TRENDING_EXPANSION"
+        and regime.adx >= 30.0
+        and regime.efficiency_ratio >= 0.50
+        and regime.bias == opp
+    ):
+        return DynamicSetupScore(
+            approved=False,
+            confidence=0.0,
+            veto_reason=f"REGIME_VETO_FREIGHT_TRAIN:ADX={regime.adx}:ER={regime.efficiency_ratio}",
+        )
     if "iron_condor" in arch:
         if regime.regime == "TRENDING_EXPANSION" and regime.adx >= 25.0:
             return DynamicSetupScore(
@@ -433,70 +423,133 @@ def score_and_filter_entry_signal(
                 confidence=0.0,
                 veto_reason="REGIME_VETO_SHORT_VOL_CLIMAX",
             )
+    return None
 
-    score = 0.66
+
+def _score_archetype_regime_fit(
+    arch: str,
+    opp: str,
+    regime: MarketRegimeSnapshot,
+    factors: list[str],
+) -> float:
+    reg = regime.regime
     if arch in _BREAKOUT_MOMENTUM_SET:
-        if regime.regime == "TRENDING_EXPANSION":
-            score += 0.09
+        if reg == "TRENDING_EXPANSION":
             factors.append("TREND_EXPANSION")
-        elif regime.regime == "VOLATILITY_COMPRESSION" and regime.volume_thrust >= 1.2:
-            score += 0.07
+            return 0.09
+        if reg == "VOLATILITY_COMPRESSION" and regime.volume_thrust >= 1.2:
             factors.append("SQUEEZE_BREAK")
-        elif regime.regime == "CHOP_MEAN_REVERTING":
-            score -= 0.06
-    elif arch in _SQUEEZE_SET:
-        if regime.regime == "VOLATILITY_COMPRESSION" or regime.vol_expansion >= 1.15:
-            score += 0.10
+            return 0.07
+        return -0.06 if reg == "CHOP_MEAN_REVERTING" else 0.0
+    if arch in _SQUEEZE_SET:
+        if reg == "VOLATILITY_COMPRESSION" or regime.vol_expansion >= 1.15:
             factors.append("VOL_SQUEEZE_SPRING")
-    elif arch in _MEAN_REVERSION_VETO_SET:
-        if regime.regime == "CHOP_MEAN_REVERTING":
-            score += 0.09
+            return 0.10
+        return 0.0
+    if arch in _MEAN_REVERSION_VETO_SET:
+        if reg == "CHOP_MEAN_REVERTING":
             factors.append("MEAN_REV_REGIME")
-        elif regime.regime == "PARABOLIC_CLIMAX" and regime.bias == opp:
-            score += 0.08
+            return 0.09
+        if reg == "PARABOLIC_CLIMAX" and regime.bias == opp:
             factors.append("CLIMAX_SNAPBACK")
-    elif "iron_condor" in arch:
-        if regime.regime in ("VOLATILITY_COMPRESSION", "CHOP_MEAN_REVERTING"):
-            score += 0.09
-            factors.append("LOW_ADX_RANGE")
+            return 0.08
+        return 0.0
+    if "iron_condor" in arch and reg in ("VOLATILITY_COMPRESSION", "CHOP_MEAN_REVERTING"):
+        factors.append("LOW_ADX_RANGE")
+        return 0.09
+    return 0.0
 
-    if "iron_condor" not in arch:
-        if regime.htf_bias == direction:
-            score += 0.07
-            factors.append("HTF_ALIGNED")
-        elif regime.htf_bias == opp and arch in _BREAKOUT_MOMENTUM_SET:
-            score -= 0.08
-            factors.append("HTF_COUNTER")
 
-    if regime.volume_thrust >= 1.45:
-        score += 0.06
-        factors.append(f"VOL_{regime.volume_thrust}x")
-    elif regime.volume_thrust < 0.70 and arch in _BREAKOUT_MOMENTUM_SET:
-        score -= 0.05
-
-    dir_clv = regime.bar_clv if s == "BUY" else -regime.bar_clv
-    if dir_clv >= 0.45:
-        score += 0.04
-        factors.append("STRONG_CLV")
-    elif dir_clv < -0.25 and arch in _BREAKOUT_MOMENTUM_SET:
-        score -= 0.05
-
+def _score_btc_and_funding(
+    arch: str,
+    s: str,
+    direction: str,
+    opp: str,
+    underlying: str,
+    btc_bias: str,
+    funding_rate: float,
+    factors: list[str],
+) -> float:
+    delta = 0.0
+    is_breakout = arch in _BREAKOUT_MOMENTUM_SET
     if underlying.upper() not in ("BTC", "XAUT", "SLVON", "CRUDE") and "iron_condor" not in arch:
         if btc_bias == direction:
-            score += 0.05
+            delta += 0.05
             factors.append("BTC_TAILWIND")
-        elif btc_bias == opp and arch in _BREAKOUT_MOMENTUM_SET:
-            score -= 0.07
+        elif btc_bias == opp and is_breakout:
+            delta -= 0.07
             factors.append("BTC_HEADWIND")
 
     fund_bps = float(funding_rate) * 10_000.0
     if (s == "BUY" and fund_bps <= -1.0) or (s == "SELL" and fund_bps >= 2.0):
-        score += 0.04
+        delta += 0.04
         factors.append("FUNDING_TAILWIND")
     elif (s == "BUY" and fund_bps >= 3.5) or (s == "SELL" and fund_bps <= -3.0):
-        score -= 0.05
+        delta -= 0.05
         factors.append("FUNDING_CROWDED")
+    return delta
 
+
+def _score_micro_and_context_factors(
+    arch: str,
+    s: str,
+    direction: str,
+    opp: str,
+    underlying: str,
+    regime: MarketRegimeSnapshot,
+    btc_bias: str,
+    funding_rate: float,
+    factors: list[str],
+) -> float:
+    delta = 0.0
+    is_breakout = arch in _BREAKOUT_MOMENTUM_SET
+    if "iron_condor" not in arch:
+        if regime.htf_bias == direction:
+            delta += 0.07
+            factors.append("HTF_ALIGNED")
+        elif regime.htf_bias == opp and is_breakout:
+            delta -= 0.08
+            factors.append("HTF_COUNTER")
+
+    if regime.volume_thrust >= 1.45:
+        delta += 0.06
+        factors.append(f"VOL_{regime.volume_thrust}x")
+    elif regime.volume_thrust < 0.70 and is_breakout:
+        delta -= 0.05
+
+    dir_clv = regime.bar_clv if s == "BUY" else -regime.bar_clv
+    if dir_clv >= 0.45:
+        delta += 0.04
+        factors.append("STRONG_CLV")
+    elif dir_clv < -0.25 and is_breakout:
+        delta -= 0.05
+
+    return delta + _score_btc_and_funding(arch, s, direction, opp, underlying, btc_bias, funding_rate, factors)
+
+
+def score_and_filter_entry_signal(
+    archetype: str,
+    side: str,
+    underlying: str,
+    regime: MarketRegimeSnapshot,
+    btc_bias: str = "NEUTRAL",
+    funding_rate: float = 0.0,
+) -> DynamicSetupScore:
+    """Apply hard counter-regime vetoes and output a calibrated dynamic confidence (0.54..0.96)."""
+    arch = (archetype or "").strip().lower()
+    s = side.upper()
+    direction = "BULL" if s == "BUY" else "BEAR"
+    opp = "BEAR" if s == "BUY" else "BULL"
+
+    veto = _check_entry_regime_veto(arch, s, opp, regime)
+    if veto is not None:
+        return veto
+
+    factors: list[str] = []
+    score = 0.66 + _score_archetype_regime_fit(arch, opp, regime, factors)
+    score += _score_micro_and_context_factors(
+        arch, s, direction, opp, underlying, regime, btc_bias, funding_rate, factors
+    )
     return DynamicSetupScore(
         approved=True,
         confidence=round(max(0.54, min(0.96, score)), 3),
@@ -558,6 +611,241 @@ def _round_tick(price: float, tick: float) -> float:
     return round(round(price / tick) * tick, 8)
 
 
+def _ratchet_stop(
+    candidate_raw: float,
+    stage: str,
+    *,
+    is_buy: bool,
+    current_price: float,
+    stop_price: float,
+    tick: float,
+    runner_mode: bool,
+    new_target: float | None = None,
+    promote: bool = False,
+) -> PositionManagementDecision | None:
+    cand = max(tick, _round_tick(candidate_raw, tick))
+    safe = (
+        min(cand, max(tick, _round_tick(current_price - tick * 2.0, tick)))
+        if is_buy
+        else max(cand, _round_tick(current_price + tick * 2.0, tick))
+    )
+    improves = (safe > stop_price + tick * 0.5) if is_buy else (safe < stop_price - tick * 0.5)
+    if improves or (promote and not runner_mode):
+        return PositionManagementDecision(
+            action="UPDATE_STOP",
+            new_stop_price=safe if improves else stop_price,
+            new_target_price=new_target,
+            runner_mode=promote or runner_mode,
+            trail_stage=stage,
+        )
+    return None
+
+
+def _evaluate_partial_tp1(
+    *,
+    is_buy: bool,
+    entry_price: float,
+    current_price: float,
+    executable: float,
+    stop_price: float,
+    target_price: float,
+    init_risk: float,
+    fee_buf: float,
+    peak_floor: float,
+    qty: int,
+    tick: float,
+    cfg: StagedTradeConfig,
+) -> PositionManagementDecision | None:
+    tp1_raw = entry_price + (1.0 if is_buy else -1.0) * init_risk * cfg.partial_tp1_r
+    tp1_price = max(tick, _round_tick(tp1_raw, tick))
+    if target_price > 0:
+        tp1_price = min(tp1_price, target_price) if is_buy else max(tp1_price, target_price)
+    hit_tp1 = (executable >= tp1_price) if is_buy else (executable <= tp1_price)
+    if not hit_tp1:
+        return None
+
+    # Without an actual partial fill, retain the original hard target and normal trail.
+    close_qty = math.floor(qty * cfg.partial_close_fraction)
+    if not 0 < close_qty < qty:
+        return None
+
+    lock_off = max(fee_buf, init_risk * cfg.post_partial_lock_r, peak_floor)
+    locked_sl = (
+        max(stop_price, _round_tick(entry_price + lock_off, tick))
+        if is_buy
+        else min(stop_price, max(tick, _round_tick(entry_price - lock_off, tick)))
+    )
+    safe_sl = (
+        min(locked_sl, max(tick, _round_tick(current_price - tick * 2.0, tick)))
+        if is_buy
+        else max(locked_sl, _round_tick(current_price + tick * 2.0, tick))
+    )
+    final_sl = max(stop_price, safe_sl) if is_buy else min(stop_price, safe_sl)
+    lifted_tp = max(
+        tick,
+        _round_tick(entry_price + (1.0 if is_buy else -1.0) * init_risk * cfg.runner_ceiling_r, tick),
+    )
+    return PositionManagementDecision(
+        action="PARTIAL_EXIT",
+        exit_reason="PARTIAL_TP1",
+        partial_qty=close_qty,
+        new_stop_price=final_sl,
+        new_target_price=lifted_tp,
+        runner_mode=True,
+        trail_stage="RUNNER_TRAIL",
+    )
+
+
+def _evaluate_pre_runner_invalidation(
+    *,
+    is_buy: bool,
+    entry_price: float,
+    current_price: float,
+    stop_price: float,
+    init_risk: float,
+    current_r: float,
+    peak_r: float,
+    tick: float,
+    regime: MarketRegimeSnapshot,
+) -> PositionManagementDecision | None:
+    opp_dir = "BEAR" if is_buy else "BULL"
+    opp_di = (regime.minus_di > regime.plus_di + 4.0) if is_buy else (regime.plus_di > regime.minus_di + 4.0)
+    opp_clv = (regime.bar_clv <= -0.35) if is_buy else (regime.bar_clv >= 0.35)
+    ema_flip = (regime.ema_fast < regime.ema_slow) if is_buy else (regime.ema_fast > regime.ema_slow)
+
+    if (
+        current_r <= -0.35
+        and peak_r < 0.45
+        and regime.bias == opp_dir
+        and ema_flip
+        and opp_di
+        and opp_clv
+        and regime.adx >= 20.0
+    ):
+        return PositionManagementDecision(action="EXIT", exit_reason="STRUCTURE_INVALIDATION")
+
+    if (
+        current_r <= -0.15
+        and peak_r < 0.35
+        and regime.regime == "CHOP_MEAN_REVERTING"
+        and regime.efficiency_ratio < 0.20
+        and regime.adx < 17.0
+    ):
+        cap_sl = entry_price - init_risk * 0.55 if is_buy else entry_price + init_risk * 0.55
+        struct_sl = (
+            regime.tight_swing_low - regime.atr * 0.25
+            if is_buy
+            else regime.tight_swing_high + regime.atr * 0.25
+        )
+        tight = max(cap_sl, struct_sl) if is_buy else min(cap_sl, struct_sl)
+        clamped = min(tight, current_price - tick * 3.0) if is_buy else max(tight, current_price + tick * 3.0)
+        return _ratchet_stop(
+            clamped,
+            "INITIAL",
+            is_buy=is_buy,
+            current_price=current_price,
+            stop_price=stop_price,
+            tick=tick,
+            runner_mode=False,
+        )
+    return None
+
+
+def _evaluate_adaptive_trail(
+    *,
+    is_buy: bool,
+    is_opt: bool,
+    entry_price: float,
+    current_price: float,
+    stop_price: float,
+    eff_peak: float,
+    init_risk: float,
+    fav_move: float,
+    peak_move: float,
+    current_r: float,
+    peak_r: float,
+    fee_buf: float,
+    peak_floor: float,
+    cushion: float,
+    tick: float,
+    runner_mode: bool,
+    runner_eligible: bool,
+    cfg: StagedTradeConfig,
+    regime: MarketRegimeSnapshot | None,
+) -> PositionManagementDecision | None:
+    vol_unit = regime.atr if (not is_opt and regime and regime.atr > 0) else init_risk * 0.72
+    fav_climax = bool(
+        regime
+        and (
+            (is_buy and (regime.rsi >= 78.0 or (regime.bb_zscore >= 2.5 and regime.vol_expansion >= 1.5)))
+            or (not is_buy and (regime.rsi <= 22.0 or (regime.bb_zscore <= -2.5 and regime.vol_expansion >= 1.5)))
+        )
+    )
+    opp_wick = bool(
+        regime
+        and peak_r >= 2.5
+        and (
+            (is_buy and regime.bar_clv <= -0.55 and regime.vol_expansion >= 1.35)
+            or (not is_buy and regime.bar_clv >= 0.55 and regime.vol_expansion >= 1.35)
+        )
+    )
+    mom_decay = bool(regime and peak_r >= 2.0 and regime.efficiency_ratio < 0.24 and regime.adx < 20.0)
+    strong_trend = bool(
+        regime
+        and regime.regime == "TRENDING_EXPANSION"
+        and regime.adx >= 26.0
+        and regime.efficiency_ratio >= 0.40
+        and not fav_climax
+        and not opp_wick
+    )
+
+    def _apply(cand: float, stage: str) -> PositionManagementDecision | None:
+        return _ratchet_stop(
+            cand,
+            stage,
+            is_buy=is_buy,
+            current_price=current_price,
+            stop_price=stop_price,
+            tick=tick,
+            runner_mode=runner_mode,
+        )
+
+    if peak_r >= 4.5 or (peak_r >= 2.8 and (fav_climax or opp_wick)):
+        lock_pct = 0.84 if (fav_climax or opp_wick) else 0.78
+        atr_mult = 0.75 if (fav_climax or opp_wick) else 0.95
+        trail_dist = max(init_risk * 0.35, min(init_risk * 0.85, vol_unit * atr_mult))
+        chand = (eff_peak - trail_dist) if is_buy else (eff_peak + trail_dist)
+        mfe_floor = (entry_price + peak_move * lock_pct) if is_buy else (entry_price - peak_move * lock_pct)
+        return _apply(max(chand, mfe_floor) if is_buy else min(chand, mfe_floor), "PARABOLIC_LOCK")
+    if peak_r >= 2.8 or (runner_mode and mom_decay):
+        lock_pct = 0.74 if mom_decay else (0.62 if strong_trend else 0.66)
+        atr_mult = 1.05 if mom_decay else (1.40 if strong_trend else 1.25)
+        trail_dist = max(init_risk * 0.55, min(init_risk * 1.20, vol_unit * atr_mult))
+        chand = (eff_peak - trail_dist) if is_buy else (eff_peak + trail_dist)
+        mfe_floor = (entry_price + peak_move * lock_pct) if is_buy else (entry_price - peak_move * lock_pct)
+        return _apply(max(chand, mfe_floor) if is_buy else min(chand, mfe_floor), "MOMENTUM_LOCK")
+    if runner_mode or (runner_eligible and current_r >= cfg.partial_tp1_r):
+        atr_mult = 1.85 if strong_trend else 1.55
+        trail_dist = max(init_risk * 0.85, min(init_risk * 1.50, vol_unit * atr_mult))
+        chand = (eff_peak - trail_dist) if is_buy else (eff_peak + trail_dist)
+        min_floor_off = max(fee_buf, init_risk * cfg.post_partial_lock_r, peak_floor)
+        min_floor = (entry_price + min_floor_off) if is_buy else (entry_price - min_floor_off)
+        return _apply(max(chand, min_floor) if is_buy else min(chand, min_floor), "RUNNER_TRAIL")
+    if peak_floor > 0.0:
+        off = min(fav_move - cushion, max(peak_floor, fee_buf + init_risk * cfg.breakeven_lock_r))
+        if off >= fee_buf:
+            return _apply((entry_price + off) if is_buy else (entry_price - off), "PEAK_LOCK")
+    elif not runner_eligible and peak_r >= 1.10:
+        lock_off = max(fee_buf, init_risk * 0.55)
+        return _apply((entry_price + lock_off) if is_buy else (entry_price - lock_off), "RUNNER_TRAIL")
+    elif (current_r if is_opt else peak_r) >= cfg.breakeven_trigger_r:
+        desired = fee_buf + init_risk * cfg.breakeven_lock_r
+        be_off = desired if is_opt else min(desired, fav_move - cushion)
+        if be_off >= fee_buf:
+            return _apply((entry_price + be_off) if is_buy else (entry_price - be_off), "BREAKEVEN")
+    return None
+
+
 def evaluate_staged_position_management(
     *,
     side: str,
@@ -602,10 +890,10 @@ def evaluate_staged_position_management(
         "PARABOLIC_LOCK",
         "PEAK_LOCK",
     }
-    if is_buy and stop_price > 0 and current_price <= stop_price:
-        reason = "RUNNER_TRAIL_EXIT" if runner_mode else ("TRAIL_SL" if is_trailing else "STOP_LOSS")
-        return PositionManagementDecision(action="EXIT", exit_reason=reason)
-    if not is_buy and stop_price > 0 and current_price >= stop_price:
+    stop_hit = stop_price > 0 and (
+        (is_buy and current_price <= stop_price) or (not is_buy and current_price >= stop_price)
+    )
+    if stop_hit:
         reason = "RUNNER_TRAIL_EXIT" if runner_mode else ("TRAIL_SL" if is_trailing else "STOP_LOSS")
         return PositionManagementDecision(action="EXIT", exit_reason=reason)
 
@@ -616,7 +904,6 @@ def evaluate_staged_position_management(
 
     fav_move = (current_price - entry_price) if is_buy else (entry_price - current_price)
     current_r = fav_move / init_risk
-
     prev_peak = peak_price if peak_price > 0 else entry_price
     eff_peak = max(prev_peak, current_price, entry_price) if is_buy else min(prev_peak, current_price, entry_price)
     peak_move = (eff_peak - entry_price) if is_buy else (entry_price - eff_peak)
@@ -624,204 +911,76 @@ def evaluate_staged_position_management(
 
     cfg = get_staged_trade_config(instrument_type, timeframe_sec=timeframe_sec, regime=regime)
     runner_eligible = is_runner_archetype(archetype)
-
-    if is_opt:
-        fee_buf = entry_price * 0.045
-    else:
-        rt_fee = taker_fee_rate * 2.0 * 1.18
-        spread_frac = max(2.0, typical_spread_bps) / 10_000.0
-        fee_buf = entry_price * (rt_fee + spread_frac * 1.25)
-
-    executable = (bid if (is_buy and bid > 0) else (ask if (not is_buy and ask > 0) else current_price))
+    fee_buf = (
+        entry_price * 0.045
+        if is_opt
+        else entry_price * (taker_fee_rate * 2.0 * 1.18 + (max(2.0, typical_spread_bps) / 10_000.0) * 1.25)
+    )
+    executable = bid if (is_buy and bid > 0) else (ask if (not is_buy and ask > 0) else current_price)
     retain = compute_regime_profit_retention_ratio(regime)
     peak_floor = (peak_move * retain) if (not is_opt and runner_eligible and peak_r >= 1.0) else 0.0
     spread = max(0.0, ask - bid) if (bid > 0 and ask > 0) else 0.0
     cushion = max(2.0 * tick, init_risk * 0.15, 2.0 * spread)
 
-    def _ratchet(candidate_raw: float, stage: str, new_target: float | None = None, promote: bool = False):
-        cand = max(tick, _round_tick(candidate_raw, tick))
-        safe = (
-            min(cand, max(tick, _round_tick(current_price - tick * 2.0, tick)))
-            if is_buy
-            else max(cand, _round_tick(current_price + tick * 2.0, tick))
-        )
-        improves = (safe > stop_price + tick * 0.5) if is_buy else (safe < stop_price - tick * 0.5)
-        if improves or (promote and not runner_mode):
-            return PositionManagementDecision(
-                action="UPDATE_STOP",
-                new_stop_price=safe if improves else stop_price,
-                new_target_price=new_target,
-                runner_mode=promote or runner_mode,
-                trail_stage=stage,
-            )
-        return None
+    # 2. A gap through both TP1 and the final target closes the full position.
+    if target_price > 0 and ((is_buy and executable >= target_price) or (not is_buy and executable <= target_price)):
+        return PositionManagementDecision(action="EXIT", exit_reason="RUNNER_TARGET" if runner_mode else "TARGET")
 
-    # 2. Partial TP1 Harvest & Uncapped Runner Promotion
+    # 3. Partial TP1 Harvest & Uncapped Runner Promotion
     if runner_eligible and not partial_taken and not runner_mode:
-        tp1_raw = entry_price + (1.0 if is_buy else -1.0) * init_risk * cfg.partial_tp1_r
-        tp1_price = max(tick, _round_tick(tp1_raw, tick))
-        if target_price > 0:
-            tp1_price = min(tp1_price, target_price) if is_buy else max(tp1_price, target_price)
-        hit_tp1 = (executable >= tp1_price) if is_buy else (executable <= tp1_price)
-        if hit_tp1:
-            lock_off = max(fee_buf, init_risk * cfg.post_partial_lock_r, peak_floor)
-            locked_sl = (
-                max(stop_price, _round_tick(entry_price + lock_off, tick))
-                if is_buy
-                else min(stop_price, max(tick, _round_tick(entry_price - lock_off, tick)))
-            )
-            safe_sl = (
-                min(locked_sl, max(tick, _round_tick(current_price - tick * 2.0, tick)))
-                if is_buy
-                else max(locked_sl, _round_tick(current_price + tick * 2.0, tick))
-            )
-            final_sl = max(stop_price, safe_sl) if is_buy else min(stop_price, safe_sl)
-            lifted_tp = max(
-                tick,
-                _round_tick(entry_price + (1.0 if is_buy else -1.0) * init_risk * cfg.runner_ceiling_r, tick),
-            )
-            close_qty = int(math.floor(qty * cfg.partial_close_fraction))
-            if close_qty >= 1 and (qty - close_qty) >= 1:
-                return PositionManagementDecision(
-                    action="PARTIAL_EXIT",
-                    exit_reason="PARTIAL_TP1",
-                    partial_qty=close_qty,
-                    new_stop_price=final_sl,
-                    new_target_price=lifted_tp,
-                    runner_mode=True,
-                    trail_stage="RUNNER_TRAIL",
-                )
-            return PositionManagementDecision(
-                action="UPDATE_STOP",
-                new_stop_price=final_sl,
-                new_target_price=lifted_tp,
-                runner_mode=True,
-                trail_stage="RUNNER_TRAIL",
-            )
-
-    # 3. Hard target exit
-    if target_price > 0:
-        if (is_buy and executable >= target_price) or (not is_buy and executable <= target_price):
-            return PositionManagementDecision(
-                action="EXIT",
-                exit_reason="RUNNER_TARGET" if runner_mode else "TARGET",
-            )
+        tp1_dec = _evaluate_partial_tp1(
+            is_buy=is_buy,
+            entry_price=entry_price,
+            current_price=current_price,
+            executable=executable,
+            stop_price=stop_price,
+            target_price=target_price,
+            init_risk=init_risk,
+            fee_buf=fee_buf,
+            peak_floor=peak_floor,
+            qty=qty,
+            tick=tick,
+            cfg=cfg,
+        )
+        if tp1_dec is not None:
+            return tp1_dec
 
     # 4. Early Structure Invalidation & Chop-Decay Stop Tightening (Futures only, pre-runner)
     if regime is not None and not is_opt and not runner_mode and trail_stage == "INITIAL":
-        opp_dir = "BEAR" if is_buy else "BULL"
-        opp_di = (regime.minus_di > regime.plus_di + 4.0) if is_buy else (regime.plus_di > regime.minus_di + 4.0)
-        opp_clv = (regime.bar_clv <= -0.35) if is_buy else (regime.bar_clv >= 0.35)
-        ema_flip = (regime.ema_fast < regime.ema_slow) if is_buy else (regime.ema_fast > regime.ema_slow)
-
-        if (
-            current_r <= -0.35
-            and peak_r < 0.45
-            and regime.bias == opp_dir
-            and ema_flip
-            and opp_di
-            and opp_clv
-            and regime.adx >= 20.0
-        ):
-            return PositionManagementDecision(action="EXIT", exit_reason="STRUCTURE_INVALIDATION")
-
-        if (
-            current_r <= -0.15
-            and peak_r < 0.35
-            and regime.regime == "CHOP_MEAN_REVERTING"
-            and regime.efficiency_ratio < 0.20
-            and regime.adx < 17.0
-        ):
-            cap_sl = entry_price - init_risk * 0.55 if is_buy else entry_price + init_risk * 0.55
-            struct_sl = (
-                regime.tight_swing_low - regime.atr * 0.25
-                if is_buy
-                else regime.tight_swing_high + regime.atr * 0.25
-            )
-            tight = max(cap_sl, struct_sl) if is_buy else min(cap_sl, struct_sl)
-            clamped = min(tight, current_price - tick * 3.0) if is_buy else max(tight, current_price + tick * 3.0)
-            upd = _ratchet(clamped, "INITIAL")
-            if upd is not None:
-                return upd
+        inv_dec = _evaluate_pre_runner_invalidation(
+            is_buy=is_buy,
+            entry_price=entry_price,
+            current_price=current_price,
+            stop_price=stop_price,
+            init_risk=init_risk,
+            current_r=current_r,
+            peak_r=peak_r,
+            tick=tick,
+            regime=regime,
+        )
+        if inv_dec is not None:
+            return inv_dec
 
     # 5. Adaptive Chandelier + Parabolic Climax + Peak-Floor Trail
-    vol_unit = regime.atr if (not is_opt and regime and regime.atr > 0) else init_risk * 0.72
-    fav_climax = bool(
-        regime
-        and (
-            (is_buy and (regime.rsi >= 78.0 or (regime.bb_zscore >= 2.5 and regime.vol_expansion >= 1.5)))
-            or (not is_buy and (regime.rsi <= 22.0 or (regime.bb_zscore <= -2.5 and regime.vol_expansion >= 1.5)))
-        )
+    trail_dec = _evaluate_adaptive_trail(
+        is_buy=is_buy,
+        is_opt=is_opt,
+        entry_price=entry_price,
+        current_price=current_price,
+        stop_price=stop_price,
+        eff_peak=eff_peak,
+        init_risk=init_risk,
+        fav_move=fav_move,
+        peak_move=peak_move,
+        current_r=current_r,
+        peak_r=peak_r,
+        fee_buf=fee_buf,
+        peak_floor=peak_floor,
+        cushion=cushion,
+        tick=tick,
+        runner_mode=runner_mode,
+        runner_eligible=runner_eligible,
+        cfg=cfg,
+        regime=regime,
     )
-    opp_wick = bool(
-        regime
-        and peak_r >= 2.5
-        and (
-            (is_buy and regime.bar_clv <= -0.55 and regime.vol_expansion >= 1.35)
-            or (not is_buy and regime.bar_clv >= 0.55 and regime.vol_expansion >= 1.35)
-        )
-    )
-    mom_decay = bool(regime and peak_r >= 2.0 and regime.efficiency_ratio < 0.24 and regime.adx < 20.0)
-    strong_trend = bool(
-        regime
-        and regime.regime == "TRENDING_EXPANSION"
-        and regime.adx >= 26.0
-        and regime.efficiency_ratio >= 0.40
-        and not fav_climax
-        and not opp_wick
-    )
-
-    if peak_r >= 4.5 or (peak_r >= 2.8 and (fav_climax or opp_wick)):
-        lock_pct = 0.84 if (fav_climax or opp_wick) else 0.78
-        atr_mult = 0.75 if (fav_climax or opp_wick) else 0.95
-        trail_dist = max(init_risk * 0.35, min(init_risk * 0.85, vol_unit * atr_mult))
-        chand = (eff_peak - trail_dist) if is_buy else (eff_peak + trail_dist)
-        mfe_floor = (entry_price + peak_move * lock_pct) if is_buy else (entry_price - peak_move * lock_pct)
-        target_sl = max(chand, mfe_floor) if is_buy else min(chand, mfe_floor)
-        upd = _ratchet(target_sl, "PARABOLIC_LOCK")
-        if upd is not None:
-            return upd
-    elif peak_r >= 2.8 or (runner_mode and mom_decay):
-        lock_pct = 0.74 if mom_decay else (0.62 if strong_trend else 0.66)
-        atr_mult = 1.05 if mom_decay else (1.40 if strong_trend else 1.25)
-        trail_dist = max(init_risk * 0.55, min(init_risk * 1.20, vol_unit * atr_mult))
-        chand = (eff_peak - trail_dist) if is_buy else (eff_peak + trail_dist)
-        mfe_floor = (entry_price + peak_move * lock_pct) if is_buy else (entry_price - peak_move * lock_pct)
-        target_sl = max(chand, mfe_floor) if is_buy else min(chand, mfe_floor)
-        upd = _ratchet(target_sl, "MOMENTUM_LOCK")
-        if upd is not None:
-            return upd
-    elif runner_mode or (runner_eligible and current_r >= cfg.partial_tp1_r):
-        atr_mult = 1.85 if strong_trend else 1.55
-        trail_dist = max(init_risk * 0.85, min(init_risk * 1.50, vol_unit * atr_mult))
-        chand = (eff_peak - trail_dist) if is_buy else (eff_peak + trail_dist)
-        min_floor_off = max(fee_buf, init_risk * cfg.post_partial_lock_r, peak_floor)
-        min_floor = (entry_price + min_floor_off) if is_buy else (entry_price - min_floor_off)
-        target_sl = max(chand, min_floor) if is_buy else min(chand, min_floor)
-        upd = _ratchet(target_sl, "RUNNER_TRAIL")
-        if upd is not None:
-            return upd
-    elif peak_floor > 0.0:
-        room = fav_move - cushion
-        off = min(room, max(peak_floor, fee_buf + init_risk * cfg.breakeven_lock_r))
-        if off >= fee_buf:
-            sl_cand = (entry_price + off) if is_buy else (entry_price - off)
-            upd = _ratchet(sl_cand, "PEAK_LOCK")
-            if upd is not None:
-                return upd
-    elif not runner_eligible and peak_r >= 1.10:
-        lock_off = max(fee_buf, init_risk * 0.55)
-        sl_cand = (entry_price + lock_off) if is_buy else (entry_price - lock_off)
-        upd = _ratchet(sl_cand, "RUNNER_TRAIL")
-        if upd is not None:
-            return upd
-    elif (current_r if is_opt else peak_r) >= cfg.breakeven_trigger_r:
-        desired = fee_buf + init_risk * cfg.breakeven_lock_r
-        be_off = desired if is_opt else min(desired, fav_move - cushion)
-        if be_off >= fee_buf:
-            sl_cand = (entry_price + be_off) if is_buy else (entry_price - be_off)
-            upd = _ratchet(sl_cand, "BREAKEVEN")
-            if upd is not None:
-                return upd
-
-    return PositionManagementDecision(action="HOLD")
+    return trail_dec if trail_dec is not None else PositionManagementDecision(action="HOLD")

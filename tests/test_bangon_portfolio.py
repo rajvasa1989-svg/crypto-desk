@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from core.models import BookSnapshot, Candle, ContractSpec, ExitPlan, Signal, Tick
+from core.models import BookSnapshot, Candle, ExitPlan, Signal, Tick
 from daemon import CryptoDeskDaemon
 from execution.paper_broker import PaperBroker
 from strategy.manifest import load_manifest_toml
@@ -37,16 +37,9 @@ def _bar(
     c: float,
     vol: int = 100,
 ) -> Candle:
-    return Candle(
-        instrument_key=ikey,
-        timeframe_sec=tf,
-        ts_ms=ts_ms,
-        open=o,
-        high=h,
-        low=lo,
-        close=c,
-        volume=vol,
-    )
+    from tests._factories import make_candle
+
+    return make_candle(ikey, tf, ts_ms, o, h, lo, c, vol)
 
 
 def test_inside_bar_breakout_direction_and_no_wknd() -> None:
@@ -265,16 +258,9 @@ def test_options_iron_condor_vrp_and_expiry_cutoff() -> None:
 
 def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None:
     broker = PaperBroker(usd_inr_rate=85.0)
-    spec = ContractSpec(
-        instrument_key="DELTA_INDIA:BTCUSD",
-        exchange="DELTA_INDIA",
-        underlying="BTC",
-        trading_symbol="BTCUSD",
-        instrument_type="FUTURES",
-        contract_value=0.001,
-        maker_fee_rate=0.0002,
-        taker_fee_rate=0.0005,
-    )
+    from tests._factories import make_perp_spec
+
+    spec = make_perp_spec("BTC", instrument_key="DELTA_INDIA:BTCUSD", contract_value=0.001)
     book = BookSnapshot(
         instrument_key=spec.instrument_key,
         bid_prices=(94990.0, 94980.0),
@@ -341,11 +327,11 @@ def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None
     q_half = daemon._size_signal_for_capital(half_sig, spec).qty
     assert q_full > q_half and q_half == max(1, round(q_full * 0.5))
 
-    # Roster integrity: exact 32 PAPER, 18 SHADOW, unified CRYPTO_BETA on aave/ltc/zec/xrp
+    # Roster integrity: exact 39 PAPER, 14 SHADOW, unified CRYPTO_BETA on aave/ltc/zec/xrp
     manifests = [load_manifest_toml(p) for p in sorted(PLUGINS_DIR.glob("*.toml"))]
     paper_ids = {m.strategy_id for m in manifests if m.lifecycle_state == "PAPER"}
     shadow_ids = {m.strategy_id for m in manifests if m.lifecycle_state == "SHADOW"}
-    assert len(manifests) == 55 and len(paper_ids) == 40 and len(shadow_ids) == 15
+    assert len(manifests) == 53 and len(paper_ids) == 39 and len(shadow_ids) == 14
     assert shadow_ids == {
         "aave_fut_basis_clv_1h",
         "btc_fut_trend_breakout",
@@ -358,7 +344,6 @@ def test_maker_broker_fills_and_daemon_sizing_and_roster(tmp_path: Path) -> None
         "slvon_fut_vol_squeeze",
         "sol_fut_cx_eth_btc_mom_1h",
         "btc_fut_trend_breakout_sh_v1",
-        "btc_opt_momentum_sh_v1",
         "doge_fut_fakeout_trap_2h",
         "slvon_fut_fakeout_trap_2h",
         "xrp_fut_oi_momentum_4h",

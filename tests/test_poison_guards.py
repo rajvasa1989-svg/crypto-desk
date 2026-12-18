@@ -18,17 +18,9 @@ from execution.risk_gate import RiskGate
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_crypto_risk_gate_rejects_non_finite_signal_and_spread(bad: float) -> None:
     gate = RiskGate()
-    bad_sig = Signal(
-        signal_id="s1",
-        strategy_id="btc_fut_trend_breakout",
-        instrument_key="DELTA_PERP:BTCUSD",
-        side="BUY",
-        qty=1,
-        ref_price=bad,
-        ts_ms=1_700_000_000_000,
-        underlying="BTC",
-        instrument_type="FUTURES",
-    )
+    from tests._factories import make_btc_signal
+
+    bad_sig = make_btc_signal(ref_price=bad, ts_ms=1_700_000_000_000, direction="")
     dec = gate.evaluate(bad_sig, open_positions=[])
     assert not dec.allowed
     assert dec.reason == "NON_FINITE_OR_INVALID_SIGNAL"

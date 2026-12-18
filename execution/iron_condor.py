@@ -270,6 +270,169 @@ def find_condor_candidate(
     return None
 
 
+def _step_open_condor_position(
+    pos: CondorPosition,
+    by_symbol: dict[str, CondorLegQuote],
+    now_ms: int,
+) -> tuple[CondorPosition | None, CondorPosition | None, str | None]:
+    """Advance one open Iron Condor. Returns (open_pos, closed_pos, status_text)."""
+    if now_ms >= pos.expiry_ms:
+        expired = CondorPosition(
+            plan_id=pos.plan_id,
+            underlying=pos.underlying,
+            legs=pos.legs,
+            opened_ms=pos.opened_ms,
+            expiry_ms=pos.expiry_ms,
+            deadline_ms=pos.deadline_ms,
+            credit=pos.credit,
+            entry_fee=pos.entry_fee,
+            risk_inr=pos.risk_inr,
+            scale=pos.scale,
+            target_inr=pos.target_inr,
+            marked_ms=pos.marked_ms,
+            fees_inr=pos.fees_inr,
+            pnl_inr=None,
+            unavailable=True,
+            exit_reason="Settlement unknown",
+            closed_ms=now_ms,
+        )
+        return None, expired, None
+
+    live_legs = [by_symbol[leg.symbol] for leg in pos.legs if leg.symbol in by_symbol]
+    due = now_ms >= pos.deadline_ms
+    min_req_ts = max(pos.marked_ms, pos.deadline_ms if due else 0)
+    if (
+        len(live_legs) != 4
+        or not are_condor_legs_synchronous(live_legs)
+        or any(
+            abs(live_legs[i].contract_value - pos.legs[i].contract_value) > 1e-9
+            or live_legs[i].quoted_ms < min_req_ts
+            for i in range(4)
+        )
+    ):
+        pending = CondorPosition(
+            plan_id=pos.plan_id,
+            underlying=pos.underlying,
+            legs=pos.legs,
+            opened_ms=pos.opened_ms,
+            expiry_ms=pos.expiry_ms,
+            deadline_ms=pos.deadline_ms,
+            credit=pos.credit,
+            entry_fee=pos.entry_fee,
+            risk_inr=pos.risk_inr,
+            scale=pos.scale,
+            target_inr=pos.target_inr,
+            marked_ms=pos.marked_ms,
+            fees_inr=pos.fees_inr,
+            pnl_inr=None,
+            unavailable=True,
+        )
+        st = "Exit pending · waiting for all four quotes" if due else "Waiting for all four quotes"
+        return pending, None, st
+
+    updated = mark_condor_position(pos, live_legs)
+    pnl_val = float(updated.pnl_inr or 0.0)
+    exit_reason = (
+        "Time exit"
+        if due
+        else (
+            "Profit target"
+            if pnl_val >= pos.target_inr
+            else ("Loss limit" if pnl_val <= -pos.risk_inr * 0.5 else "")
+        )
+    )
+    if exit_reason:
+        closed = CondorPosition(
+            plan_id=updated.plan_id,
+            underlying=updated.underlying,
+            legs=updated.legs,
+            opened_ms=updated.opened_ms,
+            expiry_ms=updated.expiry_ms,
+            deadline_ms=updated.deadline_ms,
+            credit=updated.credit,
+            entry_fee=updated.entry_fee,
+            risk_inr=updated.risk_inr,
+            scale=updated.scale,
+            target_inr=updated.target_inr,
+            marked_ms=updated.marked_ms,
+            fees_inr=updated.fees_inr,
+            pnl_inr=updated.pnl_inr,
+            unavailable=False,
+            exit_reason=exit_reason,
+            closed_ms=now_ms,
+            exit_prices=_ic_exit_prices(live_legs),
+        )
+        return None, closed, None
+    return updated, None, "Open"
+
+
+def _evaluate_condor_plan_entry(
+    plan: CondorPlan,
+    quotes: list[CondorLegQuote],
+    history: list[CondorPosition],
+    *,
+    now_ms: int,
+    fx: float,
+    budget_inr: float,
+    contract_values: dict[str, float],
+) -> tuple[CondorPosition | None, str]:
+    """Evaluate a single CondorPlan for a new entry. Returns (opened_pos, status_text)."""
+    pid = plan.plan_id
+    if plan.blocked_reason:
+        return None, plan.blocked_reason
+    if any(
+        h.plan_id == pid and h.closed_ms is not None and (now_ms - h.closed_ms) < plan.cooldown_hours * _IC_HOUR_MS
+        for h in history
+    ):
+        return None, "Cooling down"
+
+    bars = plan.bars_1h[-24:]
+    hour_start = (now_ms // _IC_HOUR_MS) * _IC_HOUR_MS
+    if len(bars) != 24 or any(
+        _ic_bar_ts_ms(bars[i]) != hour_start - (24 - i) * _IC_HOUR_MS or _ic_bar_close(bars[i]) <= 0.0
+        for i in range(24)
+    ):
+        return None, "Waiting for 24 closed hourly bars"
+
+    closes = [_ic_bar_close(b) for b in bars]
+    bb = _ic_bollinger(closes)
+    strength = _ic_rsi(closes)
+    if (
+        bb is None
+        or abs(bb[0]) > 0.65
+        or bb[1] > plan.bandwidth
+        or strength is None
+        or strength < 42.0
+        or strength > 58.0
+    ):
+        return None, "Waiting for a neutral range"
+
+    log_sq = sum(math.log(closes[i] / closes[i - 1]) ** 2 for i in range(1, len(closes)))
+    realized_vol = math.sqrt((log_sq / 23.0) * 8_760.0)
+    u = plan.underlying.upper()
+    cv = float(contract_values.get(u, 0.0))
+    pool = [
+        q
+        for q in quotes
+        if q.underlying.upper() == u
+        and q.quoted_ms >= hour_start
+        and 8 * _IC_HOUR_MS <= (q.expiry_ms - now_ms) <= 36 * _IC_HOUR_MS
+    ]
+    for expiry_ms in sorted({q.expiry_ms for q in pool}):
+        trade = find_condor_candidate(
+            plan,
+            [q for q in pool if q.expiry_ms == expiry_ms],
+            now_ms=now_ms,
+            fx=fx,
+            budget_inr=budget_inr,
+            realized_vol=realized_vol,
+            contract_value=cv,
+        )
+        if trade is not None:
+            return trade, "Open"
+    return None, "Waiting for four liquid legs within risk budget"
+
+
 def step_iron_condors(
     prev: CondorBookState,
     quotes: list[CondorLegQuote],
@@ -287,169 +450,31 @@ def step_iron_condors(
     status: dict[str, str] = {}
 
     for pos in prev.open_positions:
-        if now_ms >= pos.expiry_ms:
-            history.insert(
-                0,
-                CondorPosition(
-                    plan_id=pos.plan_id,
-                    underlying=pos.underlying,
-                    legs=pos.legs,
-                    opened_ms=pos.opened_ms,
-                    expiry_ms=pos.expiry_ms,
-                    deadline_ms=pos.deadline_ms,
-                    credit=pos.credit,
-                    entry_fee=pos.entry_fee,
-                    risk_inr=pos.risk_inr,
-                    scale=pos.scale,
-                    target_inr=pos.target_inr,
-                    marked_ms=pos.marked_ms,
-                    fees_inr=pos.fees_inr,
-                    pnl_inr=None,
-                    unavailable=True,
-                    exit_reason="Settlement unknown",
-                    closed_ms=now_ms,
-                ),
-            )
-            continue
+        kept, closed, st = _step_open_condor_position(pos, by_symbol, now_ms)
+        if closed is not None:
+            history.insert(0, closed)
+        if kept is not None:
+            open_list.append(kept)
+        if st is not None:
+            status[pos.plan_id] = st
 
-        live_legs = [by_symbol[leg.symbol] for leg in pos.legs if leg.symbol in by_symbol]
-        due = now_ms >= pos.deadline_ms
-        min_req_ts = max(pos.marked_ms, pos.deadline_ms if due else 0)
-        if (
-            len(live_legs) != 4
-            or not are_condor_legs_synchronous(live_legs)
-            or any(
-                abs(live_legs[i].contract_value - pos.legs[i].contract_value) > 1e-9
-                or live_legs[i].quoted_ms < min_req_ts
-                for i in range(4)
-            )
-        ):
-            open_list.append(
-                CondorPosition(
-                    plan_id=pos.plan_id,
-                    underlying=pos.underlying,
-                    legs=pos.legs,
-                    opened_ms=pos.opened_ms,
-                    expiry_ms=pos.expiry_ms,
-                    deadline_ms=pos.deadline_ms,
-                    credit=pos.credit,
-                    entry_fee=pos.entry_fee,
-                    risk_inr=pos.risk_inr,
-                    scale=pos.scale,
-                    target_inr=pos.target_inr,
-                    marked_ms=pos.marked_ms,
-                    fees_inr=pos.fees_inr,
-                    pnl_inr=None,
-                    unavailable=True,
-                )
-            )
-            status[pos.plan_id] = (
-                "Exit pending · waiting for all four quotes" if due else "Waiting for all four quotes"
-            )
-            continue
-
-        updated = mark_condor_position(pos, live_legs)
-        pnl_val = float(updated.pnl_inr or 0.0)
-        exit_reason = (
-            "Time exit"
-            if due
-            else (
-                "Profit target"
-                if pnl_val >= pos.target_inr
-                else ("Loss limit" if pnl_val <= -pos.risk_inr * 0.5 else "")
-            )
-        )
-        if exit_reason:
-            history.insert(
-                0,
-                CondorPosition(
-                    plan_id=updated.plan_id,
-                    underlying=updated.underlying,
-                    legs=updated.legs,
-                    opened_ms=updated.opened_ms,
-                    expiry_ms=updated.expiry_ms,
-                    deadline_ms=updated.deadline_ms,
-                    credit=updated.credit,
-                    entry_fee=updated.entry_fee,
-                    risk_inr=updated.risk_inr,
-                    scale=updated.scale,
-                    target_inr=updated.target_inr,
-                    marked_ms=updated.marked_ms,
-                    fees_inr=updated.fees_inr,
-                    pnl_inr=updated.pnl_inr,
-                    unavailable=False,
-                    exit_reason=exit_reason,
-                    closed_ms=now_ms,
-                    exit_prices=_ic_exit_prices(live_legs),
-                ),
-            )
-        else:
-            open_list.append(updated)
-            status[pos.plan_id] = "Open"
-
+    open_plan_ids = {p.plan_id for p in open_list}
     for plan in plans:
-        pid = plan.plan_id
-        if any(p.plan_id == pid for p in open_list):
+        if plan.plan_id in open_plan_ids:
             continue
-        if plan.blocked_reason:
-            status[pid] = plan.blocked_reason
-            continue
-        if any(
-            h.plan_id == pid and h.closed_ms is not None and (now_ms - h.closed_ms) < plan.cooldown_hours * _IC_HOUR_MS
-            for h in history
-        ):
-            status[pid] = "Cooling down"
-            continue
-
-        bars = plan.bars_1h[-24:]
-        hour_start = (now_ms // _IC_HOUR_MS) * _IC_HOUR_MS
-        if len(bars) != 24 or any(
-            _ic_bar_ts_ms(bars[i]) != hour_start - (24 - i) * _IC_HOUR_MS or _ic_bar_close(bars[i]) <= 0.0
-            for i in range(24)
-        ):
-            status[pid] = "Waiting for 24 closed hourly bars"
-            continue
-
-        closes = [_ic_bar_close(b) for b in bars]
-        bb = _ic_bollinger(closes)
-        strength = _ic_rsi(closes)
-        if (
-            bb is None
-            or abs(bb[0]) > 0.65
-            or bb[1] > plan.bandwidth
-            or strength is None
-            or strength < 42.0
-            or strength > 58.0
-        ):
-            status[pid] = "Waiting for a neutral range"
-            continue
-
-        log_sq = sum(math.log(closes[i] / closes[i - 1]) ** 2 for i in range(1, len(closes)))
-        realized_vol = math.sqrt((log_sq / 23.0) * 8_760.0)
-        u = plan.underlying.upper()
-        cv = float(contract_values.get(u, 0.0))
-        pool = [
-            q
-            for q in quotes
-            if q.underlying.upper() == u
-            and q.quoted_ms >= hour_start
-            and 8 * _IC_HOUR_MS <= (q.expiry_ms - now_ms) <= 36 * _IC_HOUR_MS
-        ]
-        status[pid] = "Waiting for four liquid legs within risk budget"
-        for expiry_ms in sorted({q.expiry_ms for q in pool}):
-            trade = find_condor_candidate(
-                plan,
-                [q for q in pool if q.expiry_ms == expiry_ms],
-                now_ms=now_ms,
-                fx=fx,
-                budget_inr=budget_inr,
-                realized_vol=realized_vol,
-                contract_value=cv,
-            )
-            if trade is not None:
-                open_list.append(trade)
-                status[pid] = "Open"
-                break
+        trade, st = _evaluate_condor_plan_entry(
+            plan,
+            quotes,
+            history,
+            now_ms=now_ms,
+            fx=fx,
+            budget_inr=budget_inr,
+            contract_values=contract_values,
+        )
+        status[plan.plan_id] = st
+        if trade is not None:
+            open_list.append(trade)
+            open_plan_ids.add(plan.plan_id)
 
     return CondorBookState(open_positions=open_list, history=history, status=status)
 

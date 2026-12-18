@@ -1,4 +1,4 @@
-"""Layer 1: SQLite WAL transactional store and thread-safe zstd Parquet recorder."""
+"""Layer 1: SQLite WAL transactional store."""
 
 from __future__ import annotations
 
@@ -8,9 +8,6 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS positions (
@@ -279,44 +276,3 @@ class DeskStore:
         with self.connect() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
             return [dict(row) for row in rows]
-
-
-class ParquetRecorder:
-    """Thread-safe zstd Parquet writer for streaming market data or telemetry batches."""
-
-    def __init__(self, file_path: Path, schema: pa.Schema) -> None:
-        self.file_path = Path(file_path)
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self.schema = schema
-        self._lock = threading.Lock()
-        self._writer: pq.ParquetWriter | None = None
-
-    def _ensure_writer(self) -> pq.ParquetWriter:
-        if self._writer is None:
-            self._writer = pq.ParquetWriter(
-                where=str(self.file_path),
-                schema=self.schema,
-                compression="zstd",
-            )
-        return self._writer
-
-    def write_rows(self, rows: list[dict[str, Any]]) -> int:
-        if not rows:
-            return 0
-        table = pa.Table.from_pylist(rows, schema=self.schema)
-        with self._lock:
-            writer = self._ensure_writer()
-            writer.write_table(table)
-        return len(rows)
-
-    def close(self) -> None:
-        with self._lock:
-            if self._writer is not None:
-                self._writer.close()
-                self._writer = None
-
-    def __enter__(self) -> ParquetRecorder:
-        return self
-
-    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
-        self.close()

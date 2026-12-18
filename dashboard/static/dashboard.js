@@ -192,6 +192,9 @@
   }
 
   function switchTab(tab) {
+    if (tab === "checkmate" || location.hash === "#checkmate") {
+      history.replaceState(null, "", location.pathname + location.search + (tab === "checkmate" ? "#checkmate" : ""));
+    }
     state.activeTab = tab;
     try { sessionStorage.setItem("crypto_v2_active_tab", tab); } catch (_e) {}
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
@@ -337,6 +340,7 @@
       { group: "Tabs", title: "Trade", sub: "Filterable ledger, forensics drawer, CSV export", run: () => switchTab("trades") },
       { group: "Tabs", title: "Delta (Live)", sub: "Read-only Delta Exchange India wallet & live lock status", run: () => switchTab("mirror") },
       { group: "Tabs", title: "Analytics", sub: "Per-instrument diagnostics, cartridges, gate funnel, heatmaps, edge explorer", run: () => switchTab("analytics") },
+      { group: "Tabs", title: "Checkmate ML", sub: "Predictions and results against our strategies", run: () => switchTab("checkmate") },
       { group: "Tabs", title: "Settings", sub: "Rolling pool guardrails, Delta fee schedules, desk logs", run: () => switchTab("settings") },
       { group: "Filters", title: "Filter: Crypto (8)", sub: "BTC, ETH, SOL, XRP, DOGE, ZEC, LTC, AAVE", run: () => { state.liveGroup = "CRYPTO"; switchTab("live"); } },
       { group: "Filters", title: "Filter: Metals & RWA (3)", sub: "XAUT Gold, SLVON Silver, CRUDE Oil", run: () => { state.liveGroup = "RWA_METALS"; switchTab("live"); } },
@@ -1228,7 +1232,9 @@
     const openRiskPct = Number(risk.open_risk_pct ?? risk.open_risk_util_pct ?? 0);
     $("kpiLossBuf").textContent = fmtInr(remBuf);
     $("kpiLossBuf").className = "rail-val " + (usedPct > 70 ? "neg" : usedPct > 35 ? "warn" : "pos");
-    $("kpiLossBufSub").textContent = `${usedPct.toFixed(0)}% SL used · Open risk ${openRiskPct.toFixed(0)}%: ${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`;
+    $("kpiLossBufSub").textContent = openRiskCap > 0
+      ? `${usedPct.toFixed(0)}% SL used · Open risk ${openRiskPct.toFixed(0)}%: ${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`
+      : `${usedPct.toFixed(0)}% SL used · Open risk: ${fmtInr(openRisk)} (10% Daily SL only)`;
     const slCardEl = $("kpiLossBuf").closest(".rail-card");
     if (slCardEl) {
       slCardEl.className = "card rail-card " + (usedPct >= 75 ? "accent-red" : usedPct >= 35 ? "accent-amber" : "accent-green");
@@ -1269,10 +1275,19 @@
     if ($("capBarMarginVal")) $("capBarMarginVal").textContent = `${fmtInr(usedMargin)} / ${fmtInr(usableCap)} (${utilPct.toFixed(1)}%)`;
     if ($("capBarMarginFill")) $("capBarMarginFill").style.width = `${Math.min(100, Math.max(0, utilPct))}%`;
     if ($("capBarLeverageVal")) $("capBarLeverageVal").textContent = `${effLev.toFixed(2)}x`;
-    if ($("capBarOpenRiskVal")) $("capBarOpenRiskVal").textContent = `${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`;
+    if ($("capBarOpenRiskVal")) {
+      $("capBarOpenRiskVal").textContent = openRiskCap > 0
+        ? `${fmtInr(openRisk)} / ${fmtInr(openRiskCap)}`
+        : `${fmtInr(openRisk)} (No Cap)`;
+    }
     if ($("capBarOpenRiskPill")) {
-      $("capBarOpenRiskPill").textContent = `${openRiskPct.toFixed(0)}%`;
-      $("capBarOpenRiskPill").className = "pill " + (openRiskPct >= 85 ? "pill-red" : openRiskPct >= 60 ? "pill-amber" : "pill-green");
+      if (openRiskCap > 0) {
+        $("capBarOpenRiskPill").textContent = `${openRiskPct.toFixed(0)}%`;
+        $("capBarOpenRiskPill").className = "pill " + (openRiskPct >= 85 ? "pill-red" : openRiskPct >= 60 ? "pill-amber" : "pill-green");
+      } else {
+        $("capBarOpenRiskPill").textContent = "SL Only";
+        $("capBarOpenRiskPill").className = "pill pill-muted";
+      }
     }
     if ($("capBarOpenRewardVal")) $("capBarOpenRewardVal").textContent = fmtInr(openReward, true);
     if ($("capBarPortfolioRr")) $("capBarPortfolioRr").textContent = portRr > 0 ? `${portRr.toFixed(2)} : 1` : "—";
@@ -1826,6 +1841,16 @@
         btns[1].classList.toggle("active", isShadowMode);
       }
     }
+    const cmStrip = $("checkmateMlStrip");
+    cmStrip.classList.toggle("hidden", !isShadowMode);
+    if (isShadowMode && !cmStrip.firstElementChild) {
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "btn btn-sm btn-ghost";
+      jump.textContent = "Checkmate ML · Predictions and results →";
+      jump.onclick = () => switchTab("checkmate");
+      cmStrip.append(jump);
+    }
     const shStrip = $("shadowOpenStrip");
     if (shStrip) {
       if (!isShadowMode) {
@@ -2125,7 +2150,42 @@
     root.dataset.report = String(r.as_of_ms);
   }
 
+  function renderStrategyActivity(snap) {
+    const root = $("strategyActivity");
+    if (!root) return;
+    const rows = (snap.scanner || []).filter(r => r.instrument_type === "FUTURES" && r.status !== "DISABLED");
+    if (!rows.some(r => r.evaluations)) {
+      root.textContent = "Waiting for the updated desk process to supply evaluation counts.";
+      return;
+    }
+    const flow = snap.feed?.trade_prints_rejected ? "Trade prints rejected · Flow features limited" : "Trade prints · No rejection reported";
+    const key = JSON.stringify([flow,rows]);
+    if (key === root.activityKey) return;
+    root.activityKey = key;
+    const blocks = ["PAPER","SHADOW"].map(book => {
+      const group = rows.filter(r => r.lifecycle_state === book);
+      const totals = group.reduce((a,r) => [a[0]+r.evaluations[1],a[1]+r.gate_counts[0],a[2]+r.gate_counts[1]], [0,0,0]);
+      return `<h4>${book} · ${totals[0]} signals · ${totals[1]} approved · ${totals[2]} blocked</h4>
+        <div style="overflow:auto;max-height:320px"><table><thead><tr><th>Strategy</th><th>Bars</th><th>Signals</th>
+        <th>Approved / blocked</th><th>Latest scan</th><th>Last gate</th><th>Extra shadow trials · approved / blocked</th></tr></thead>
+        <tbody>${group.map(r => {
+          const [bars, signals, ts] = r.evaluations;
+          const t = r.last_trial;
+          return `<tr><td>${esc(r.strategy_id)}<div class="sub-cell">${r.timeframe_min}m · ${ts ? fmtTimeIst(ts)+" IST bar open" : "Awaiting first bar"}</div></td>
+            <td>${bars}</td><td>${signals}</td><td>${r.gate_counts.join(" / ")}</td>
+            <td>${esc(r.state_note)}</td><td>${esc(r.last_gate)}</td>
+            <td>${t ? r.trial_counts.join(" / ")+'<div class="sub-cell">'+esc(t.trial)+" → "+esc(t.reason)+"</div>" : "—"}</td></tr>`;
+        }).join("")}</tbody></table></div>`;
+    });
+    const scroll = [...root.querySelectorAll("div[style]")].map(el => [el.scrollTop, el.scrollLeft]);
+    root.innerHTML = `<div class="sub-cell">Since startup or strategy reload · Warmup excluded · Extra trials counted separately · ${flow}</div>${blocks.join("")}`;
+    root.querySelectorAll("div[style]").forEach((el,i) => {
+      if (scroll[i]) [el.scrollTop, el.scrollLeft] = scroll[i];
+    });
+  }
+
   function renderAnalyticsTab(snap) {
+    renderStrategyActivity(snap);
     renderPaperResearch(snap);
     const attr = snap.attribution || {};
     const diagRows = attr.instrument_diagnostics || [];
@@ -2303,6 +2363,22 @@
           .map((r) => {
             const lbl = r.strategy_id || r.instrument_type || r.reason || r.hour || "—";
             const wr = Number(r.win_rate_pct ?? (r.trades ? (r.wins / r.trades) * 100 : 0)).toFixed(1);
+            const mp = r.model_prediction;
+            let mpCell = '<td class="num muted">—</td>';
+            if (mp && typeof mp === "object") {
+              const bTag = mp.current_bias === "BULL" ? "↑" : mp.current_bias === "BEAR" ? "↓" : mp.current_bias === "NEUTRAL" ? "•" : "";
+              const srcLbl = mp.source === "strategy_paired" ? "paired" : (mp.underlying || "model");
+              if (Number(mp.settled || 0) > 0 && mp.net_win_rate_pct != null) {
+                const expVal = Number(mp.net_expectancy_pct || 0);
+                const simVal = Number(mp.sim_net_pnl_inr || 0);
+                const rawLbl = mp.raw_36h_accuracy != null ? ` · Raw ${Number(mp.raw_36h_accuracy).toFixed(0)}%` : "";
+                mpCell = `<td class="num"><span class="${pnlCls(expVal)}">${bTag ? bTag + " " : ""}${Number(mp.net_win_rate_pct).toFixed(0)}% W (${expVal >= 0 ? "+" : ""}${expVal.toFixed(2)}%)</span><div class="sub-cell">Sim ${fmtInr(simVal, true)} · ${mp.settled} ep (${esc(srcLbl)})${rawLbl}</div></td>`;
+              } else if (Number(mp.pending || 0) > 0) {
+                mpCell = `<td class="num"><span class="muted">${bTag ? bTag + " " : ""}${mp.pending} pending</span><div class="sub-cell">${esc(srcLbl)} · awaiting settle</div></td>`;
+              } else {
+                mpCell = `<td class="num muted">${bTag || "—"}<div class="sub-cell">0 calls (${esc(srcLbl)})</div></td>`;
+              }
+            }
             return `<tr>
               <td><strong>${esc(lbl)}</strong></td>
               <td class="num">${r.trades}</td>
@@ -2311,11 +2387,12 @@
               <td class="num">${Number(r.profit_factor || 0).toFixed(2)}</td>
               <td class="num ${pnlCls(r.expectancy)}">${fmtInr(r.expectancy || 0, true)}</td>
               <td class="num">${Number(r.avg_slip_bps || 0).toFixed(1)}</td>
+              ${mpCell}
               <td class="num ${pnlCls(r.net_pnl)}"><strong>${fmtInr(r.net_pnl, true)}</strong></td>
             </tr>`;
           })
           .join("")
-      : '<tr><td colspan="8" class="empty-cell">No closed trades to slice yet.</td></tr>';
+      : '<tr><td colspan="9" class="empty-cell">No closed trades to slice yet.</td></tr>';
 
     // Strategy Cartridges & ExitPlans (moved to Analytics)
     const strats = snap.strategies || [];
@@ -2386,6 +2463,45 @@
         .map(([k, v]) => `<div class="kv-item"><span>${esc(k.replace(/_/g, " "))}</span><strong>${esc(v)}</strong></div>`)
         .join("");
     }
+
+    const ml = snap.ml_status || {};
+    if ($("mlVerdictPill")) {
+      const tone = ml.verdict_tone === "green" ? "pill-green" : ml.verdict_tone === "red" ? "pill-red" : ml.verdict_tone === "blue" ? "pill-blue" : "pill-amber";
+      $("mlVerdictPill").textContent = ml.verdict_label || "Cold Start";
+      $("mlVerdictPill").className = `pill ${tone}`;
+    }
+    if ($("mlStatusGrid")) {
+      const kv = ml.summary_kv || {};
+      $("mlStatusGrid").innerHTML = Object.entries(kv)
+        .map(([k, v]) => `<div class="kv-item"><span>${esc(k.replace(/_/g, " "))}</span><strong>${esc(v)}</strong></div>`)
+        .join("");
+    }
+    if ($("mlSymbolWrap") && $("mlSymbolBody")) {
+      const rows = ml.per_symbol || [];
+      if (!rows.length) {
+        $("mlSymbolWrap").classList.add("hidden");
+        $("mlSymbolBody").innerHTML = "";
+      } else {
+        $("mlSymbolWrap").classList.remove("hidden");
+        $("mlSymbolBody").innerHTML = rows
+          .map((r) => {
+            const mb = r.model_brier != null ? Number(r.model_brier).toFixed(4) : "—";
+            const bb = r.beta44_brier != null ? Number(r.beta44_brier).toFixed(4) : "—";
+            const edge = r.brier_edge != null ? `${Number(r.brier_edge) >= 0 ? "+" : ""}${Number(r.brier_edge).toFixed(4)}` : "—";
+            const stCls = r.beats_baseline ? "pill-green" : r.samples_seen < 12 ? "pill-amber" : "pill-muted";
+            const stLbl = r.beats_baseline ? "Beating Base" : r.samples_seen < 12 ? "Warming" : "Calibrating";
+            return `<tr>
+              <td><strong>${esc(r.symbol)}</strong></td>
+              <td class="num">${Number(r.samples_seen || 0)}</td>
+              <td class="num">${mb}</td>
+              <td class="num">${bb}</td>
+              <td class="num ${pnlCls(r.brier_edge)}">${edge}</td>
+              <td><span class="pill ${stCls}">${stLbl}</span></td>
+            </tr>`;
+          })
+          .join("");
+      }
+    }
   }
 
   async function loadLogs() {
@@ -2420,6 +2536,7 @@
     else if (state.activeTab === "trades") renderTradesTab(snap);
     else if (state.activeTab === "mirror") renderMirrorTab(snap);
     else if (state.activeTab === "analytics") renderAnalyticsTab(snap);
+    else if (state.activeTab === "checkmate") window.renderCheckmate($("checkmatePanel"), snap.checkmate_ml_v6 || {});
     else if (state.activeTab === "settings") renderSettingsTab(snap);
   }
 
@@ -2693,32 +2810,19 @@
       if (pill) {
         if (pill.disabled) return;
         const sid = pill.getAttribute("data-toggle-strat");
-        const stratObj = (state.latest?.strategies || []).find((s) => s.strategy_id === sid);
-        const currentlyEnabled = stratObj ? Boolean(stratObj.enabled) : true;
-        const openOnS = (state.latest?.positions || []).filter((p) => p.strategy_id === sid).length;
-        const stratStats = ((state.latest?.attribution?.by_strategy) || []).find((r) => r.strategy_id === sid);
-        const sampleN = Number(stratStats?.trades || 0);
-        const sampleWarn = sampleN < 30 ? `Low sample size (${sampleN} < 30 trades) — avoid reactive overfitting.` : `${sampleN} closed trades recorded.`;
-        openSafetyModal({
-          badge: currentlyEnabled ? "Disable Cartridge" : "Enable Cartridge",
-          title: `${currentlyEnabled ? "Disable" : "Enable"} ${sid}?`,
-          sub: `Writes enabled=${!currentlyEnabled} to ${sid}.toml (with snapshot backup) and reconciles plugins. ${sampleWarn}`,
-          facts: [
-            { label: "Strategy", value: sid },
-            { label: "Open Positions", value: String(openOnS) },
-            { label: "Closed Sample", value: `${sampleN} trades` },
-          ],
-          confirmText: currentlyEnabled ? "Disable Strategy" : "Enable Strategy",
-          onConfirm: async () => {
-            pill.disabled = true;
-            try {
-              const r = await apiPost(`/api/strategies/${encodeURIComponent(sid)}/toggle`, {});
-              showToast(`${sid}: ${r.enabled ? "ENABLED" : "DISABLED"}`);
-            } finally {
-              pill.disabled = false;
-            }
-          },
-        });
+        pill.disabled = true;
+        (async () => {
+          try {
+            const r = await apiPost(`/api/strategies/${encodeURIComponent(sid)}/toggle`, {});
+            showToast(`${sid}: ${r.enabled ? "ENABLED" : "DISABLED"}`);
+            const snap = await fetch("/api/state", { cache: "no-store" }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+            if (snap) render(snap);
+          } catch (err) {
+            showToast(`Toggle blocked: ${err.message}`);
+          } finally {
+            pill.disabled = false;
+          }
+        })();
         return;
       }
       const laneCard = e.target.closest(".lane-card[data-und]");
@@ -3084,9 +3188,11 @@
 
     bindEvents();
     try {
-      const savedTab = sessionStorage.getItem("crypto_v2_active_tab");
+      const savedTab = location.hash === "#checkmate" ? "checkmate" : sessionStorage.getItem("crypto_v2_active_tab");
       if (savedTab && document.getElementById(`tab-${savedTab}`)) switchTab(savedTab);
     } catch (_e) {}
+    if (location.hash === "#checkmate") switchTab("checkmate");
+    window.addEventListener("hashchange", () => { if (location.hash === "#checkmate") switchTab("checkmate"); });
     await refreshCsrfToken();
     try {
       const pBoot = sessionStorage.getItem("crypto_v2_pending_restart_boot") || "";

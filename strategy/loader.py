@@ -16,6 +16,8 @@ from core.models import ExitPlan
 from strategy.base import BaseStrategy, Strategy, StrategyRegistry
 from strategy.manifest import StrategyManifest, load_manifest_toml, validate_manifest
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_PLUGINS_DIR: Path = Path(__file__).resolve().parent / "plugins"
 
 
@@ -40,6 +42,7 @@ class CartridgeRecord(msgspec.Struct):
     mtime_ns: int
     state: str  # ACTIVE | DRAINING | DISABLED | UNBOUND | ERROR
     error: str = ""
+    binding: UnderlyingBinding | None = None
 
 
 class ReconcileResult(msgspec.Struct, frozen=True):
@@ -208,11 +211,20 @@ class DynamicPluginManager:
             sid for sid, rec in self._records.items() if rec.state == "ACTIVE" and rec.manifest.underlying == sym
         )
 
-    def unbind_all(self) -> None:
-        self._bindings.clear()
-        for sid in list(self._records.keys()):
-            self.registry.unregister(sid)
-        self._records.clear()
+    def _discover_standalone_toml_manifests(
+        self, found: dict[str, tuple[Path, Path | None, int]]
+    ) -> None:
+        engines_path = self.plugins_dir / "_engines.py"
+        if not engines_path.is_file():
+            engines_path = Path(__file__).resolve().parent / "plugins" / "_engines.py"
+        if not engines_path.is_file():
+            return
+        for entry in sorted(self.plugins_dir.iterdir()):
+            name = entry.name
+            if name.startswith("_") or name.startswith(".") or not entry.is_file() or entry.suffix != ".toml":
+                continue
+            if entry.stem not in found:
+                found[entry.stem] = (engines_path, entry, _file_mtime_ns(engines_path, entry))
 
     def discover_on_disk(self) -> dict[str, tuple[Path, Path | None, int]]:
         found: dict[str, tuple[Path, Path | None, int]] = {}
@@ -223,7 +235,6 @@ class DynamicPluginManager:
             name = entry.name
             if name.startswith("_") or name.startswith(".") or name == "snapshots":
                 continue
-
             if entry.is_dir():
                 py_path = entry / "plugin.py"
                 toml_path = entry / "manifest.toml"
@@ -231,24 +242,11 @@ class DynamicPluginManager:
                     t_path = toml_path if toml_path.is_file() else None
                     found[entry.name] = (py_path, t_path, _file_mtime_ns(py_path, t_path))
             elif entry.is_file() and entry.suffix == ".py":
-                stem = entry.stem
                 toml_candidate = entry.with_suffix(".toml")
                 t_path = toml_candidate if toml_candidate.is_file() else None
-                found[stem] = (entry, t_path, _file_mtime_ns(entry, t_path))
+                found[entry.stem] = (entry, t_path, _file_mtime_ns(entry, t_path))
 
-        # Discover standalone TOML manifests backed by shared _engines.py
-        engines_path = self.plugins_dir / "_engines.py"
-        if not engines_path.is_file():
-            engines_path = Path(__file__).resolve().parent / "plugins" / "_engines.py"
-        if engines_path.is_file():
-            for entry in sorted(self.plugins_dir.iterdir()):
-                name = entry.name
-                if name.startswith("_") or name.startswith(".") or not entry.is_file() or entry.suffix != ".toml":
-                    continue
-                stem = entry.stem
-                if stem not in found:
-                    found[stem] = (engines_path, entry, _file_mtime_ns(engines_path, entry))
-
+        self._discover_standalone_toml_manifests(found)
         return found
 
     def _drain_or_unregister(
@@ -303,6 +301,103 @@ class DynamicPluginManager:
             module,
         )
 
+    @staticmethod
+    def _restore_history(old: Any, new: Any, *, same_params: bool) -> None:
+        # Dynamic modules have fresh class identities on every code reload.
+        identity = ("underlying", "instrument_type", "perp_key", "timeframe_sec")
+        if type(old).__name__ != type(new).__name__ or any(
+            getattr(old, key, None) != getattr(new, key, None) for key in identity
+        ):
+            return
+        histories = ["_candles", "_basis_hist", "_funding_hist", "_oi_hist", "_eth_closes", "_btc_closes"]
+        if same_params:
+            histories.extend(("_bw_hist", "_cx_spread_hist", "_range_hist", "_ret_hist"))
+            if hasattr(old, "_squeeze_bars_ago") and hasattr(new, "_squeeze_bars_ago"):
+                new._squeeze_bars_ago = old._squeeze_bars_ago
+        for name in histories:
+            source, dest = getattr(old, name, None), getattr(new, name, None)
+            if source is not None and dest is not None and source is not dest:
+                dest.clear()
+                dest.extend(source)
+        if hasattr(old, "_bars_since_signal") and hasattr(new, "_bars_since_signal"):
+            new._bars_since_signal = old._bars_since_signal
+
+    @staticmethod
+    def _resolve_cartridge_module(
+        sid: str,
+        py_path: Path,
+        mtime_ns: int,
+        preloaded_mod: Any | None,
+        shared_mod_cache: dict[tuple[str, int], Any],
+    ) -> Any:
+        if preloaded_mod is not None:
+            return preloaded_mod
+        if py_path.name == "_engines.py":
+            eng_key = (str(py_path), py_path.stat().st_mtime_ns)
+            module = shared_mod_cache.get(eng_key)
+            if module is None:
+                module = _load_module_from_path(py_path, f"_engines_{eng_key[1]}")
+                shared_mod_cache[eng_key] = module
+            return module
+        return _load_module_from_path(py_path, f"{sid}_{mtime_ns}")
+
+    def _activate_cartridge(
+        self,
+        manifest: StrategyManifest,
+        binding: UnderlyingBinding,
+        py_path: Path,
+        toml_path: Path | None,
+        mtime_ns: int,
+        preloaded_mod: Any | None,
+        shared_mod_cache: dict[tuple[str, int], Any],
+        *,
+        loaded: list[str],
+        reloaded: list[str],
+        errors: dict[str, str],
+    ) -> None:
+        sid = manifest.strategy_id
+        try:
+            module = self._resolve_cartridge_module(sid, py_path, mtime_ns, preloaded_mod, shared_mod_cache)
+            cls = _resolve_strategy_class(module, manifest.entry_class)
+            strategy_obj = _instantiate_strategy(cls, manifest, binding, manifest.params, manifest.exit_plan)
+            old_obj = self.registry.get(sid)
+            if old_obj is not None:
+                prev = self._records.get(sid)
+                self._restore_history(
+                    old_obj, strategy_obj, same_params=prev is not None and prev.manifest.params == manifest.params
+                )
+                self.registry.unregister(sid)
+                self.registry.register(strategy_obj, enabled=True)
+                reloaded.append(sid)
+            else:
+                self.registry.register(strategy_obj, enabled=True)
+                loaded.append(sid)
+            self._records[sid] = CartridgeRecord(
+                strategy_id=sid,
+                manifest=manifest,
+                module_path=str(py_path),
+                manifest_path=str(toml_path) if toml_path else "",
+                mtime_ns=mtime_ns,
+                state="ACTIVE",
+                binding=binding,
+            )
+        except Exception as exc:
+            errors[sid] = str(exc)
+            if self.registry.get(sid) is not None:
+                if self._has_open_position(sid):
+                    self.registry.set_enabled(sid, False)
+                else:
+                    self.registry.unregister(sid)
+            self._records[sid] = CartridgeRecord(
+                strategy_id=sid,
+                manifest=manifest,
+                module_path=str(py_path),
+                manifest_path=str(toml_path) if toml_path else "",
+                mtime_ns=mtime_ns,
+                state="ERROR",
+                error=str(exc),
+            )
+
     def reconcile(self) -> ReconcileResult:
         disk_entries = self.discover_on_disk()
         loaded: list[str] = []
@@ -318,6 +413,9 @@ class DynamicPluginManager:
                 manifest, preloaded_mod = self._load_manifest_for_entry(key, py_path, toml_path, mtime_ns)
             except Exception as exc:
                 errors[key] = str(exc)
+                self._drain_or_unregister(
+                    key, deleted_from_disk=False, draining_out=draining, unregistered_out=unregistered
+                )
                 fallback = StrategyManifest(strategy_id=key, underlying="UNKNOWN", enabled=False)
                 self._records[key] = CartridgeRecord(
                     strategy_id=key,
@@ -335,7 +433,7 @@ class DynamicPluginManager:
             seen_sids.add(sid)
             prev = self._records.get(sid)
 
-            if not manifest.enabled or manifest.lifecycle_state == "QUARANTINED":
+            if not manifest.enabled or manifest.lifecycle_state in {"QUARANTINED", "DRAINING"}:
                 self._records[sid] = CartridgeRecord(
                     strategy_id=sid,
                     manifest=manifest,
@@ -359,6 +457,9 @@ class DynamicPluginManager:
                 or (manifest.instrument_type == "OPTIONS" and (not binding.ce_key or not binding.pe_key))
             )
             if missing_keys or binding is None:
+                self._drain_or_unregister(
+                    sid, deleted_from_disk=False, draining_out=draining, unregistered_out=unregistered
+                )
                 self._records[sid] = CartridgeRecord(
                     strategy_id=sid,
                     manifest=manifest,
@@ -372,72 +473,25 @@ class DynamicPluginManager:
             already_active = (
                 prev is not None
                 and prev.state == "ACTIVE"
+                and prev.binding == binding
                 and prev.mtime_ns == mtime_ns
                 and self.registry.get(sid) is not None
             )
             if already_active:
                 continue
 
-            try:
-                if preloaded_mod is not None:
-                    module = preloaded_mod
-                elif py_path.name == "_engines.py":
-                    eng_key = (str(py_path), py_path.stat().st_mtime_ns)
-                    module = shared_mod_cache.get(eng_key)
-                    if module is None:
-                        module = _load_module_from_path(py_path, f"_engines_{eng_key[1]}")
-                        shared_mod_cache[eng_key] = module
-                else:
-                    module = _load_module_from_path(py_path, f"{sid}_{mtime_ns}")
-                cls = _resolve_strategy_class(module, manifest.entry_class)
-                strategy_obj = _instantiate_strategy(cls, manifest, binding, manifest.params, manifest.exit_plan)
-                old_obj = self.registry.get(sid)
-                if old_obj is not None:
-                    # FIX-30: Preserve warmed candle history across hot-reload when timeframe matches
-                    old_candles = getattr(old_obj, "_candles", None)
-                    new_candles = getattr(strategy_obj, "_candles", None)
-                    if (
-                        old_candles is not None
-                        and new_candles is not None
-                        and getattr(old_obj, "timeframe_sec", None)
-                        == getattr(strategy_obj, "timeframe_sec", None)
-                    ):
-                        try:
-                            new_candles.clear()
-                            new_candles.extend(old_candles)
-                        except Exception:
-                            pass
-                    self.registry.unregister(sid)
-                    self.registry.register(strategy_obj, enabled=True)
-                    reloaded.append(sid)
-                else:
-                    self.registry.register(strategy_obj, enabled=True)
-                    loaded.append(sid)
-                self._records[sid] = CartridgeRecord(
-                    strategy_id=sid,
-                    manifest=manifest,
-                    module_path=str(py_path),
-                    manifest_path=str(toml_path) if toml_path else "",
-                    mtime_ns=mtime_ns,
-                    state="ACTIVE",
-                )
-            except Exception as exc:
-                errors[sid] = str(exc)
-                # FIX-29: Never leave a stale strategy actively running when its hot-reload fails
-                if self.registry.get(sid) is not None:
-                    if self._has_open_position(sid):
-                        self.registry.set_enabled(sid, False)
-                    else:
-                        self.registry.unregister(sid)
-                self._records[sid] = CartridgeRecord(
-                    strategy_id=sid,
-                    manifest=manifest,
-                    module_path=str(py_path),
-                    manifest_path=str(toml_path) if toml_path else "",
-                    mtime_ns=mtime_ns,
-                    state="ERROR",
-                    error=str(exc),
-                )
+            self._activate_cartridge(
+                manifest,
+                binding,
+                py_path,
+                toml_path,
+                mtime_ns,
+                preloaded_mod,
+                shared_mod_cache,
+                loaded=loaded,
+                reloaded=reloaded,
+                errors=errors,
+            )
 
         for sid in sorted(set(self._records.keys()) - seen_sids):
             self._drain_or_unregister(
@@ -454,28 +508,6 @@ class DynamicPluginManager:
             unregistered=tuple(sorted(unregistered)),
             errors=errors,
         )
-
-    def required_underlyings(self) -> set[str]:
-        result: set[str] = set()
-        for key, (py_path, toml_path, mtime_ns) in self.discover_on_disk().items():
-            try:
-                manifest, _ = self._load_manifest_for_entry(key, py_path, toml_path, mtime_ns)
-                if manifest.enabled and manifest.lifecycle_state != "QUARANTINED":
-                    result.add(manifest.underlying)
-            except Exception:
-                continue
-        return result
-
-    def required_timeframes(self) -> tuple[int, ...]:
-        tfs: set[int] = set()
-        for key, (py_path, toml_path, mtime_ns) in self.discover_on_disk().items():
-            try:
-                manifest, _ = self._load_manifest_for_entry(key, py_path, toml_path, mtime_ns)
-                if manifest.enabled and manifest.lifecycle_state != "QUARANTINED":
-                    tfs.update(manifest.timeframes_sec)
-            except Exception:
-                continue
-        return tuple(sorted(tfs)) or (60,)
 
     def records(self) -> dict[str, CartridgeRecord]:
         return dict(self._records)

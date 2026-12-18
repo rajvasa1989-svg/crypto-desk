@@ -100,6 +100,16 @@ class DeskBackup:
         finally:
             chk.close()
 
+    def _prune_old_backups(self) -> None:
+        for old_name in self._list_verified_dirs()[self.keep_count :]:
+            old_path = self.root / old_name
+            if not old_path.is_dir() or old_path.is_symlink():
+                continue
+            children = list(old_path.iterdir())
+            if not all(re.match(r"^(paper|shadow)\.db(-wal|-shm)?$", c.name) for c in children):
+                continue
+            shutil.rmtree(old_path, ignore_errors=True)
+
     def run(self, now_ts_ms: int | None = None, *, force: bool = False) -> bool:
         """Run one backup cycle if due. Returns True if a new verified pair was published."""
         now = int(now_ts_ms if now_ts_ms is not None else time.time() * 1000)
@@ -107,9 +117,7 @@ class DeskBackup:
             return False
 
         with self._lock:
-            if self._busy or self._suspended:
-                return False
-            if not force and now < self._retry_at_ms:
+            if self._busy or self._suspended or (not force and now < self._retry_at_ms):
                 return False
             self._busy = True
 
@@ -138,14 +146,7 @@ class DeskBackup:
                 self._last_error = ""
                 self._retry_at_ms = 0
 
-            for old_name in self._list_verified_dirs()[self.keep_count :]:
-                old_path = self.root / old_name
-                if not old_path.is_dir() or old_path.is_symlink():
-                    continue
-                children = list(old_path.iterdir())
-                if not all(re.match(r"^(paper|shadow)\.db(-wal|-shm)?$", c.name) for c in children):
-                    continue
-                shutil.rmtree(old_path, ignore_errors=True)
+            self._prune_old_backups()
             return True
         except Exception as exc:
             err_msg = str(exc)[:180]

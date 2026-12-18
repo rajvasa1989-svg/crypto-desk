@@ -53,6 +53,68 @@ def expand_delta_frame(frame: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _parse_l2_levels(levels: Any) -> tuple[tuple[float, ...], tuple[int, ...]]:
+    prices: list[float] = []
+    qtys: list[int] = []
+    for lvl in (levels or [])[:15]:
+        if isinstance(lvl, dict):
+            p = _to_float(lvl.get("limit_price") or lvl.get("price"))
+            q = _to_int(lvl.get("size") or lvl.get("qty"))
+        elif isinstance(lvl, (list, tuple)) and len(lvl) >= 2:
+            p = _to_float(lvl[0])
+            q = _to_int(lvl[1])
+        else:
+            continue
+        if p > 0.0 and q > 0:
+            prices.append(p)
+            qtys.append(q)
+    return tuple(prices), tuple(qtys)
+
+
+def _parse_v2_ticker(msg: dict[str, Any], instrument_key: str, ts_ms: int, funding_is_percent: bool) -> Tick | None:
+    raw_quotes = msg.get("quotes")
+    quotes: dict[str, Any] = raw_quotes if isinstance(raw_quotes, dict) else {}
+    raw_greeks = msg.get("greeks")
+    greeks: dict[str, Any] = raw_greeks if isinstance(raw_greeks, dict) else {}
+    ltp = _to_float(msg.get("close") or msg.get("last_price") or msg.get("mark_price"))
+    if ltp <= 0.0:
+        return None
+    funding_raw = msg.get("funding_rate")
+    mark_raw = msg.get("mark_price")
+    spot_raw = msg.get("spot_price")
+    funding_val = (
+        (_to_float(funding_raw) / 100.0)
+        if (funding_raw is not None and funding_is_percent)
+        else (_to_float(funding_raw) if funding_raw is not None else None)
+    )
+    # FIX-37: Always use cumulative rolling volume; never mix per-trade size into BarBuilder.
+    raw_vol = msg.get("volume") if msg.get("volume") is not None else 0
+    raw_oi = msg.get("oi_contracts") if msg.get("oi_contracts") is not None else msg.get("oi")
+    return Tick(
+        instrument_key=instrument_key,
+        ts_ms=ts_ms,
+        ltp=ltp,
+        volume=_to_int(raw_vol),
+        oi=_to_int(raw_oi),
+        bid=_to_float(quotes.get("best_bid")),
+        ask=_to_float(quotes.get("best_ask")),
+        funding_rate=funding_val,
+        mark_price=_to_float(mark_raw) if mark_raw is not None else None,
+        spot_price=_to_float(spot_raw) if spot_raw is not None else None,
+        iv=_to_float(quotes.get("mark_iv")) if quotes.get("mark_iv") is not None else None,
+        delta=_to_float(greeks.get("delta")) if greeks.get("delta") is not None else None,
+        gamma=_to_float(greeks.get("gamma")) if greeks.get("gamma") is not None else None,
+        theta=_to_float(greeks.get("theta")) if greeks.get("theta") is not None else None,
+        vega=_to_float(greeks.get("vega")) if greeks.get("vega") is not None else None,
+        mark_basis=_to_float(msg.get("mark_basis")) if msg.get("mark_basis") is not None else None,
+        oi_change_6h_usd=(
+            _to_float(msg.get("oi_change_usd_6h")) if msg.get("oi_change_usd_6h") is not None else None
+        ),
+        bid_iv=_to_float(quotes.get("bid_iv")) if quotes.get("bid_iv") is not None else None,
+        ask_iv=_to_float(quotes.get("ask_iv")) if quotes.get("ask_iv") is not None else None,
+    )
+
+
 def parse_delta_message(
     msg: dict[str, Any],
     symbol_to_key: dict[str, str],
@@ -71,92 +133,20 @@ def parse_delta_message(
         if isinstance(raw_ts, int) and raw_ts > 10**14
         else (int(raw_ts) if isinstance(raw_ts, int) and raw_ts > 10**11 else now_ms())
     )
-
     if msg_type == "v2/ticker":
-        raw_quotes = msg.get("quotes")
-        quotes: dict[str, Any] = raw_quotes if isinstance(raw_quotes, dict) else {}
-        raw_greeks = msg.get("greeks")
-        greeks: dict[str, Any] = raw_greeks if isinstance(raw_greeks, dict) else {}
-        ltp = _to_float(msg.get("close") or msg.get("last_price") or msg.get("mark_price"))
-        if ltp <= 0.0:
-            return None, None
-        bid = _to_float(quotes.get("best_bid"))
-        ask = _to_float(quotes.get("best_ask"))
-        funding_raw = msg.get("funding_rate")
-        mark_raw = msg.get("mark_price")
-        spot_raw = msg.get("spot_price")
-        funding_val = (_to_float(funding_raw) / 100.0) if (funding_raw is not None and funding_is_percent) else (
-            _to_float(funding_raw) if funding_raw is not None else None
-        )
-        # FIX-37: Always use cumulative rolling volume; never mix per-trade size into BarBuilder.
-        raw_vol = msg.get("volume") if msg.get("volume") is not None else 0
-        raw_oi = msg.get("oi_contracts") if msg.get("oi_contracts") is not None else msg.get("oi")
-        tick = Tick(
-            instrument_key=instrument_key,
-            ts_ms=ts_ms,
-            ltp=ltp,
-            volume=_to_int(raw_vol),
-            oi=_to_int(raw_oi),
-            bid=bid,
-            ask=ask,
-            funding_rate=funding_val,
-            mark_price=_to_float(mark_raw) if mark_raw is not None else None,
-            spot_price=_to_float(spot_raw) if spot_raw is not None else None,
-            iv=_to_float(quotes.get("mark_iv")) if quotes.get("mark_iv") is not None else None,
-            delta=_to_float(greeks.get("delta")) if greeks.get("delta") is not None else None,
-            gamma=_to_float(greeks.get("gamma")) if greeks.get("gamma") is not None else None,
-            theta=_to_float(greeks.get("theta")) if greeks.get("theta") is not None else None,
-            vega=_to_float(greeks.get("vega")) if greeks.get("vega") is not None else None,
-            mark_basis=_to_float(msg.get("mark_basis")) if msg.get("mark_basis") is not None else None,
-            oi_change_6h_usd=(
-                _to_float(msg.get("oi_change_usd_6h")) if msg.get("oi_change_usd_6h") is not None else None
-            ),
-            bid_iv=_to_float(quotes.get("bid_iv")) if quotes.get("bid_iv") is not None else None,
-            ask_iv=_to_float(quotes.get("ask_iv")) if quotes.get("ask_iv") is not None else None,
-        )
-        return tick, None
-
+        return _parse_v2_ticker(msg, instrument_key, ts_ms, funding_is_percent), None
     if msg_type in {"ob_l2", "l2_orderbook"}:
-        buy_levels = msg.get("buy") or msg.get("bids") or msg.get("b") or []
-        sell_levels = msg.get("sell") or msg.get("asks") or msg.get("a") or []
-        bid_prices: list[float] = []
-        bid_qtys: list[int] = []
-        ask_prices: list[float] = []
-        ask_qtys: list[int] = []
-        for lvl in buy_levels[:15]:
-            if isinstance(lvl, dict):
-                p = _to_float(lvl.get("limit_price") or lvl.get("price"))
-                q = _to_int(lvl.get("size") or lvl.get("qty"))
-            elif isinstance(lvl, (list, tuple)) and len(lvl) >= 2:
-                p = _to_float(lvl[0])
-                q = _to_int(lvl[1])
-            else:
-                continue
-            if p > 0.0 and q > 0:
-                bid_prices.append(p)
-                bid_qtys.append(q)
-        for lvl in sell_levels[:15]:
-            if isinstance(lvl, dict):
-                p = _to_float(lvl.get("limit_price") or lvl.get("price"))
-                q = _to_int(lvl.get("size") or lvl.get("qty"))
-            elif isinstance(lvl, (list, tuple)) and len(lvl) >= 2:
-                p = _to_float(lvl[0])
-                q = _to_int(lvl[1])
-            else:
-                continue
-            if p > 0.0 and q > 0:
-                ask_prices.append(p)
-                ask_qtys.append(q)
+        bid_prices, bid_qtys = _parse_l2_levels(msg.get("buy") or msg.get("bids") or msg.get("b"))
+        ask_prices, ask_qtys = _parse_l2_levels(msg.get("sell") or msg.get("asks") or msg.get("a"))
         book = BookSnapshot(
             instrument_key=instrument_key,
             ts_ms=ts_ms,
-            bid_prices=tuple(bid_prices),
-            bid_qtys=tuple(bid_qtys),
-            ask_prices=tuple(ask_prices),
-            ask_qtys=tuple(ask_qtys),
+            bid_prices=bid_prices,
+            bid_qtys=bid_qtys,
+            ask_prices=ask_prices,
+            ask_qtys=ask_qtys,
         )
         return None, book
-
     return None, None
 
 
@@ -236,6 +226,10 @@ class DeltaFeed:
         return self._connected
 
     @property
+    def trade_prints_rejected(self) -> bool:
+        return "all_trades" in self._rejected_channels
+
+    @property
     def last_msg_ts_ms(self) -> int:
         return self._last_msg_ts_ms
 
@@ -310,39 +304,23 @@ class DeltaFeed:
                 batch = syms[i : i + chunk_size]
                 await ws.send(json.dumps(self.build_subscribe_payload(batch, channels=(ch,))))
 
-    async def _process_raw_frame(self, raw: str | bytes) -> bool:
-        """Parse and publish a raw WS frame; return True iff valid fresh market data was published."""
-        self._last_msg_ts_ms = now_ms()
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(data, dict):
-            return False
-        msg_type = str(data.get("type") or "").lower()
-        if msg_type == "error":
-            logger.warning("Delta WS error payload: %s", data)
-            return False
-        if msg_type == "subscriptions":
-            for channel in data.get("channels") or []:
-                if channel.get("error"):
-                    ch_name = str(channel.get("name") or "").strip().lower()
-                    if ch_name:
-                        if ch_name not in self._rejected_channels:
-                            self._rejected_channels.add(ch_name)
-                            logger.warning(
-                                "Delta rejected subscription channel '%s' (suppressing future retries): %s",
-                                ch_name,
-                                channel,
-                            )
-                    else:
-                        logger.error("Delta rejected subscription: %s", channel)
-            return False
-        trade_print = parse_delta_trade_print(data, self._symbol_to_key)
-        if trade_print is not None:
-            self._last_data_ts_ms = max(self._last_data_ts_ms, int(trade_print["ts_ms"]))
-            await self.bus.publish_async("trade_print", trade_print)
-            return True
+    def _record_subscription_errors(self, data: dict[str, Any]) -> None:
+        for channel in data.get("channels") or []:
+            if not channel.get("error"):
+                continue
+            ch_name = str(channel.get("name") or "").strip().lower()
+            if not ch_name:
+                logger.error("Delta rejected subscription: %s", channel)
+                continue
+            if ch_name not in self._rejected_channels:
+                self._rejected_channels.add(ch_name)
+                logger.warning(
+                    "Delta rejected subscription channel '%s' (suppressing future retries): %s",
+                    ch_name,
+                    channel,
+                )
+
+    async def _publish_expanded_rows(self, data: dict[str, Any]) -> bool:
         published_valid = False
         for row in expand_delta_frame(data):
             if not (row.get("ts") or row.get("timestamp")):
@@ -357,45 +335,98 @@ class DeltaFeed:
                 published_valid = True
         return published_valid
 
+    async def _process_raw_frame(self, raw: str | bytes) -> bool:
+        """Parse and publish a raw WS frame; return True iff valid fresh market data was published."""
+        self._last_msg_ts_ms = now_ms()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(data, dict):
+            return False
+        msg_type = str(data.get("type") or "").lower()
+        if msg_type == "error":
+            logger.warning("Delta WS error payload: %s", data)
+            return False
+        if msg_type == "subscriptions":
+            self._record_subscription_errors(data)
+            return False
+        trade_print = parse_delta_trade_print(data, self._symbol_to_key)
+        if trade_print is not None:
+            self._last_data_ts_ms = max(self._last_data_ts_ms, int(trade_print["ts_ms"]))
+            await self.bus.publish_async("trade_print", trade_print)
+            return True
+        return await self._publish_expanded_rows(data)
+
+    def _try_calibrate_clock_offset(self, raw_diff: int, *, min_streak: int, max_spread_ms: int) -> bool:
+        if abs(raw_diff) > 300_000:
+            return False
+        self._offset_samples.append(raw_diff)
+        if len(self._offset_samples) > 5:
+            self._offset_samples = self._offset_samples[-5:]
+        if self._stale_reject_streak < min_streak or len(self._offset_samples) < 3:
+            return False
+        recent = self._offset_samples[-3:]
+        if (max(recent) - min(recent)) <= max_spread_ms:
+            self._clock_offset_ms = float(sorted(recent)[1])
+            self._stale_reject_streak = 0
+            return True
+        return False
+
     def _is_fresh_exchange_ts(self, exch_ts_ms: int) -> bool:
         """Skew-tolerant freshness check with auto-recalibration so clock shifts never lock out ticks."""
-        local_ms = now_ms()
-        raw_diff = local_ms - int(exch_ts_ms)
+        raw_diff = now_ms() - int(exch_ts_ms)
         if self._clock_offset_ms is None:
             if -5_000 <= raw_diff < 15_000:
                 self._clock_offset_ms = float(raw_diff)
                 self._stale_reject_streak = 0
                 return True
-            # Track consistent clock skew (e.g., local clock >10s ahead/behind exchange, bounded to ±5 min)
-            if abs(raw_diff) <= 300_000:
-                self._offset_samples.append(raw_diff)
-                if len(self._offset_samples) > 5:
-                    self._offset_samples = self._offset_samples[-5:]
-                if len(self._offset_samples) >= 3:
-                    recent = self._offset_samples[-3:]
-                    if (max(recent) - min(recent)) <= 3_000:
-                        self._clock_offset_ms = float(sorted(recent)[1])
-                        self._stale_reject_streak = 0
-                        return True
-            return False
+            return self._try_calibrate_clock_offset(raw_diff, min_streak=0, max_spread_ms=3_000)
         adj_age = raw_diff - int(self._clock_offset_ms)
         if -10_000 <= adj_age < 30_000:
             self._clock_offset_ms = 0.9 * self._clock_offset_ms + 0.1 * float(raw_diff)
             self._stale_reject_streak = 0
             return True
-        # Auto-recalibrate if OS sleep/NTP/exchange clock shifted consistently
-        if abs(raw_diff) <= 300_000:
-            self._stale_reject_streak += 1
-            self._offset_samples.append(raw_diff)
-            if len(self._offset_samples) > 5:
-                self._offset_samples = self._offset_samples[-5:]
-            if self._stale_reject_streak >= 5:
-                recent = self._offset_samples[-3:]
-                if len(recent) >= 3 and (max(recent) - min(recent)) <= 5_000:
-                    self._clock_offset_ms = float(sorted(recent)[1])
-                    self._stale_reject_streak = 0
-                    return True
-        return False
+        self._stale_reject_streak += 1
+        return self._try_calibrate_clock_offset(raw_diff, min_streak=5, max_spread_ms=5_000)
+
+    async def _stall_watchdog(self, sock: Any, state: dict[str, float]) -> None:
+        while self._running and self._connected:
+            await asyncio.sleep(15.0)
+            elapsed = time.monotonic() - state["last_data_mono"]
+            if elapsed >= self._stall_timeout_sec:
+                self._stall_reconnects += 1
+                logger.warning(
+                    "Delta WS data-clock stalled for %.1fs (raw_frames=%d); forcing reconnect",
+                    elapsed,
+                    int(state["raw_frames_seen"]),
+                )
+                try:
+                    await sock.close()
+                except Exception as exc:
+                    logger.debug("Error closing stalled Delta WS socket: %s", exc)
+                return
+
+    async def _stream_session(self, ws: Any) -> None:
+        self._ws = ws
+        self._connected = True
+        self._clock_offset_ms = None
+        self._offset_samples.clear()
+        self._stale_reject_streak = 0
+        if self._on_status_change:
+            self._on_status_change(True, "connected")
+        await self._send_subscriptions(ws)
+        state = {"last_data_mono": time.monotonic(), "raw_frames_seen": 0.0}
+        watchdog_task = asyncio.create_task(self._stall_watchdog(ws, state))
+        try:
+            async for raw in ws:
+                if not self._running:
+                    break
+                state["raw_frames_seen"] += 1.0
+                if await self._process_raw_frame(raw):
+                    state["last_data_mono"] = time.monotonic()
+        finally:
+            watchdog_task.cancel()
 
     async def run(self) -> None:
         """Connect and stream 24/7 with exponential backoff reconnection and data-clock stall watchdog."""
@@ -410,44 +441,8 @@ class DeltaFeed:
                     ping_timeout=30,
                     max_size=2**22,
                 ) as ws:
-                    self._ws = ws
-                    self._connected = True
-                    self._clock_offset_ms = None
-                    self._offset_samples.clear()
-                    self._stale_reject_streak = 0
                     backoff = 1.0
-                    if self._on_status_change:
-                        self._on_status_change(True, "connected")
-                    await self._send_subscriptions(ws)
-                    last_data_mono = time.monotonic()
-                    raw_frames_seen = 0
-
-                    async def _stall_watchdog(sock: Any) -> None:
-                        while self._running and self._connected:
-                            await asyncio.sleep(15.0)
-                            if (time.monotonic() - last_data_mono) >= self._stall_timeout_sec:
-                                self._stall_reconnects += 1
-                                logger.warning(
-                                    "Delta WS data-clock stalled for %.1fs (raw_frames=%d); forcing reconnect",
-                                    time.monotonic() - last_data_mono,
-                                    raw_frames_seen,
-                                )
-                                try:
-                                    await sock.close()
-                                except Exception:
-                                    pass
-                                return
-
-                    watchdog_task = asyncio.create_task(_stall_watchdog(ws))
-                    try:
-                        async for raw in ws:
-                            if not self._running:
-                                break
-                            raw_frames_seen += 1
-                            if await self._process_raw_frame(raw):
-                                last_data_mono = time.monotonic()
-                    finally:
-                        watchdog_task.cancel()
+                    await self._stream_session(ws)
             except asyncio.CancelledError:
                 self._running = False
                 raise
@@ -468,5 +463,5 @@ class DeltaFeed:
         if self._ws is not None:
             try:
                 await self._ws.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Error closing Delta WS during stop: %s", exc)

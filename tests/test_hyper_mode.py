@@ -316,7 +316,7 @@ def test_p1_maker_exit_partial_tp_and_theta_option_timestop(tmp_path: Path) -> N
     )
     opt_sig = Signal(
         signal_id="s_opt_theta",
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         instrument_key=opt_spec.instrument_key,
         side="BUY",
         qty=5,
@@ -368,7 +368,7 @@ def test_p1_otm_option_buy_ban(tmp_path: Path) -> None:
     )
     btc_opt_sig = Signal(
         signal_id="s_otm_btc",
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         instrument_key=btc_opt_spec.instrument_key,
         side="BUY",
         qty=2,
@@ -617,7 +617,7 @@ def test_p3_feature_bridge_ml_kelly_and_segment_scorecard(tmp_path: Path) -> Non
         "net_pnl, r_multiple, mfe_pct, mae_pct, exit_reason, slippage_bps, entry_order_id, "
         "exit_order_id, opened_ts_ms, closed_ts_ms) VALUES "
         "('t1','p1','btc_fut_trend_breakout','BTC','FUTURES','DELTA_PERP:BTCUSD','BUY',2,90000,91000,200.0,20.0,-2.0,178.0,1.5,1.2,0.2,'TARGET',3.0,'o1','o2',1000,2000),"
-        "('t2','p2','btc_opt_momentum','BTC','OPTIONS','DELTA_OPT:C-BTC-90000','BUY',5,300,260,-100.0,35.0,0.0,-135.0,-1.0,0.1,1.3,'STOP_LOSS',12.0,'o3','o4',1000,2000)"
+        "('t2','p2','fixture_opt_directional','BTC','OPTIONS','DELTA_OPT:C-BTC-90000','BUY',5,300,260,-100.0,35.0,0.0,-135.0,-1.0,0.1,1.3,'STOP_LOSS',12.0,'o3','o4',1000,2000)"
     )
     sc_data = build_segment_scorecard(store)
     assert sc_data["total_trades"] == 2

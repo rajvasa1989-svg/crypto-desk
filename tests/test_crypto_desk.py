@@ -74,7 +74,7 @@ def test_delta_ws_v2_parser_ob_l2_and_ticker() -> None:
     assert book2.ask_prices == (95121.5,)
 
 
-def test_all_22_cartridges_load_cleanly() -> None:
+def test_all_cartridges_load_cleanly() -> None:
     registry = StrategyRegistry()
     mgr = DynamicPluginManager(registry, plugins_dir=ROOT_DIR / "strategy" / "plugins")
     resolver = DeltaProductResolver()
@@ -85,11 +85,11 @@ def test_all_22_cartridges_load_cleanly() -> None:
         mgr.bind_underlying(u, perp_key=perp.instrument_key, ce_key=ce, pe_key=pe, qty=1, perp_qty=1)
 
     recs = mgr.records()
-    assert len(recs) == 55
+    assert len(recs) == 53
     futures = [r for r in recs.values() if r.manifest.instrument_type == "FUTURES"]
     options = [r for r in recs.values() if r.manifest.instrument_type == "OPTIONS"]
     assert len(futures) == 43
-    assert len(options) == 12
+    assert len(options) == 10
     assert all(r.state == ("ACTIVE" if r.manifest.enabled else "DISABLED") and not r.error for r in recs.values())
 
 
@@ -126,25 +126,19 @@ def test_risk_gate_50k_shared_pool_5k_daily_sl_and_open_risk_cap() -> None:
     assert gate.rolling_capital == 50_000.0
     assert gate.usable_capital == 47_500.0
     assert gate.daily_loss_limit_inr == 5_000.0
-    assert gate.open_risk_cap_inr == 4_000.0
+    assert gate.open_risk_cap_inr == 0.0
 
     gate.sync_utc_day("2026-12-11")
     gate.record_realized_pnl(-5_050.0)
     assert gate.halted is True
     assert gate.halt_reason == "DAILY_LOSS_LIMIT"
 
-    sig = Signal(
-        signal_id="s1",
-        strategy_id="btc_fut_trend_breakout",
-        instrument_key="DELTA_PERP:BTCUSD",
-        side="BUY",
-        qty=1,
+    from tests._factories import make_btc_signal
+
+    sig = make_btc_signal(
         ref_price=95_000.0,
         ts_ms=now_ms(),
         exit_plan=ExitPlan(sl_pct=0.015, target_pct=0.036),
-        underlying="BTC",
-        direction="BULL",
-        instrument_type="FUTURES",
     )
     dec = gate.evaluate(sig, open_positions=[], contract_value=0.001)
     assert dec.allowed is False
@@ -155,7 +149,7 @@ def test_risk_gate_50k_shared_pool_5k_daily_sl_and_open_risk_cap() -> None:
     assert gate.halted is False
     assert gate.daily_realized_pnl == 0.0
 
-    # Open-risk-at-stop cap (80% of daily SL = ₹4,000 rolling) blocks a 4th position when open risk exceeds cap
+    # Default gate has no open-risk cap (10% Rolling Daily SL is sole hard SL blocker)
     from execution.risk_gate import UNDERLYING_CLUSTER
 
     assert set(SUPPORTED_UNDERLYINGS).issubset(set(UNDERLYING_CLUSTER.keys()))
@@ -192,17 +186,28 @@ def test_risk_gate_50k_shared_pool_5k_daily_sl_and_open_risk_cap() -> None:
         direction="BULL",
         instrument_type="FUTURES",
     )
-    dec4 = gate.evaluate(sig_4th, open_positions=open_3, contract_value=0.1)
+    dec4_uncapped = gate.evaluate(sig_4th, open_positions=open_3, contract_value=0.1)
+    assert dec4_uncapped.allowed is True and dec4_uncapped.reason == "OK"
+
+    # Explicit opt-in open-risk cap (80% of daily SL = ₹4,000 rolling) still enforces MAX_OPEN_RISK_CAP when enabled
+    gate_capped = RiskGate(
+        initial_capital=50_000.0,
+        max_capital_util_pct=0.95,
+        daily_loss_limit_pct=0.10,
+        max_open_risk_pct_of_daily_sl=0.80,
+    )
+    assert gate_capped.open_risk_cap_inr == 4_000.0
+    dec4 = gate_capped.evaluate(sig_4th, open_positions=open_3, contract_value=0.1)
     assert dec4.allowed is False and dec4.reason == "MAX_OPEN_RISK_CAP"
 
     # Smaller signal within ₹4,000 open-risk cap & ₹47,500 usable margin is allowed
-    dec_ok = gate.evaluate(sig_4th, open_positions=open_3[:1], contract_value=0.1)
+    dec_ok = gate_capped.evaluate(sig_4th, open_positions=open_3[:1], contract_value=0.1)
     assert dec_ok.allowed is True and dec_ok.reason == "OK"
 
     # 95% usable margin cap (₹47,500 rolling) blocks oversized margin requests
     sig_oversized = Signal(
         signal_id="s_big",
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         instrument_key="DELTA_OPT:C-BTC-95000",
         side="BUY",
         qty=1000,
@@ -259,17 +264,9 @@ def test_delta_live_mirror_paused_by_default_and_hmac(tmp_path: Path) -> None:
     store = DeskStore(tmp_path / "mirror.db")
     mirror = DeltaLiveMirror(store, paused=True)
     assert mirror.paused is True
-    res = mirror.mirror_order(
-        paper_ref_id="ord_1",
-        product_id=27,
-        instrument_key="DELTA_PERP:BTCUSD",
-        underlying="BTC",
-        instrument_type="FUTURES",
-        strategy_id="btc_fut_trend_breakout",
-        side="BUY",
-        paper_qty=1,
-        price=95_000.0,
-    )
+    from tests._factories import btc_mirror_order_kwargs
+
+    res = mirror.mirror_order(**btc_mirror_order_kwargs(paper_ref_id="ord_1", paper_qty=1, price=95_000.0))
     assert res["status"] == "SKIPPED_PAUSED"
     sig = sign_delta_request(secret="test_secret", method="GET", timestamp="1700000000", path="/v2/wallet/balances")
     assert len(sig) == 64
@@ -294,7 +291,7 @@ def test_dashboard_api_csrf_and_toml_workbench(tmp_path: Path) -> None:
     assert h.status_code == 200
     hdata = h.json()
     assert hdata["port"] == 8503
-    assert hdata["strategies_count"] == 55
+    assert hdata["strategies_count"] == 53
     assert "csrf_token" not in hdata
     import re as _re
 
@@ -334,7 +331,7 @@ def test_strategy_fixes_squeeze_expiry_option_quote_and_funding_units() -> None:
 
     # 2) Options strategy does NOT invent a fake price when option tick is missing
     opt_strat = OptionsDirectionalMomentumStrategy(
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         underlying="BTC",
         instrument_type="OPTIONS",
         perp_key="DELTA_PERP:BTCUSD",
@@ -494,16 +491,16 @@ def test_dynamic_risk_parity_lot_sizing(tmp_path: Path) -> None:
         cache_dir=tmp_path / "cache",
         plugins_dir=ROOT_DIR / "strategy" / "plugins",
     )
-    # ₹50k shared pool (2.0% fut / 1.5% opt 1R parity + SL-safe isolated leverage up to 20x):
-    # BTC Futures (cv=0.001, px=47,400 -> 1 lot = ₹4,029; 2% risk = ₹1,000; sl=1.5% -> target ₹66,667 -> ~17 lots)
+    # ₹50k shared pool (unified 3.0% 1R parity + 3.0x max futures notional + SL-safe isolated leverage up to 20x):
+    # BTC Futures (cv=0.001, px=47,400 -> 1 lot = ₹4,029; 3% risk = ₹1,500; sl=1.5% -> target ₹100,000 -> ~24 lots)
     q_btc_fut = daemon._compute_paper_qty(0.001, 47_400.0, sl_pct=0.015, instrument_type="FUTURES")
-    assert 15 <= q_btc_fut <= 19
+    assert 22 <= q_btc_fut <= 27
 
-    # XRP Futures (cv=1.0, px=0.78 -> 1 lot = ₹66.3; 2% risk = ₹1,000; sl=1.8% -> target ₹55,556 -> ~838 lots)
+    # XRP Futures (cv=1.0, px=0.78 -> 1 lot = ₹66.3; 3% risk = ₹1,500; sl=1.8% -> target ₹83,333 -> ~1,256 lots)
     q_xrp_fut = daemon._compute_paper_qty(1.0, 0.78, sl_pct=0.018, instrument_type="FUTURES")
-    assert 800 <= q_xrp_fut <= 880
+    assert 1200 <= q_xrp_fut <= 1320
 
-    # BTC Options (cv=0.001, px=235 -> 1 lot = ₹19.98; 0.75% risk = ₹375; sl=24% -> prem ₹1,562.5 -> ~78 lots)
+    # BTC Options (cv=0.001, px=235 -> 1 lot = ₹19.98; unified 3.0% risk = ₹1,500; sl=24% -> prem ₹6,250 -> ~312 lots)
     opt_spec = ContractSpec(
         instrument_key="DELTA_OPT:C-BTC-47400-121226",
         exchange="DELTA_INDIA",
@@ -514,7 +511,7 @@ def test_dynamic_risk_parity_lot_sizing(tmp_path: Path) -> None:
     )
     sig = Signal(
         signal_id="s_opt",
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         instrument_key=opt_spec.instrument_key,
         side="BUY",
         qty=1,
@@ -526,7 +523,7 @@ def test_dynamic_risk_parity_lot_sizing(tmp_path: Path) -> None:
         instrument_type="OPTIONS",
     )
     sized = daemon._size_signal_for_capital(sig, opt_spec)
-    assert 70 <= sized.qty <= 86
+    assert 295 <= sized.qty <= 330
 
 
 def test_dashboard_v2_upgrade_gate_funnel_toggle_reconcile_and_public_ws(tmp_path: Path) -> None:
@@ -579,7 +576,7 @@ def test_dashboard_v2_upgrade_gate_funnel_toggle_reconcile_and_public_ws(tmp_pat
     snap = client.get("/api/state").json()
     assert snap["positions"][0]["r_multiple"] == 0.0
     assert snap["positions"][0]["mfe_pct"] == 0.0
-    assert "session_regime" in snap and snap["session_regime"]["total_strategies"] == 55
+    assert "session_regime" in snap and snap["session_regime"]["total_strategies"] == 53
     assert "funding_telemetry" in snap and len(snap["funding_telemetry"]["instruments"]) == 11
     assert "options_telemetry" in snap and len(snap["options_telemetry"]) == 3
     assert snap["risk"]["open_risk_at_stop_inr"] > 0.0
@@ -808,7 +805,7 @@ def test_delta_fee_accuracy_all_tiers_and_rolled_option_fallback(tmp_path: Path)
         entry_price=200.0,
         opened_ts_ms=now_ms(),
         last_price=220.0,
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         underlying="BTC",
         direction="BULL",
         instrument_type="OPTIONS",
@@ -896,7 +893,7 @@ def test_smart_exits_streak_lock_regime_filter_and_scanner(tmp_path: Path) -> No
         last_price=200.0,
         stop_price=140.0,
         target_price=270.0,
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         underlying="BTC",
         direction="BULL",
         instrument_type="OPTIONS",
@@ -942,9 +939,9 @@ def test_smart_exits_streak_lock_regime_filter_and_scanner(tmp_path: Path) -> No
     daemon.bootstrap_universe(fetch_live_products=False)
     daemon._last_data_ts_ms = now_ms()
     snap = daemon.state_snapshot()
-    assert len(snap["scanner"]) == 55
-    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "PAPER") == 40
-    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "SHADOW") == 15
+    assert len(snap["scanner"]) == 53
+    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "PAPER") == 39
+    assert sum(1 for r in snap["scanner"] if r["lifecycle_state"] == "SHADOW") == 14
 
     # BTC 1h bearish regime blocks SOL trend_breakout BULL, while allowing vwap_reversion fade & AAVE NONE gate
     daemon._regime_1h["BTC"] = {"trend": "BEAR", "ema_gap_pct": -0.005, "atr_pct": 0.003}
@@ -1395,7 +1392,7 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
     opt_spec = resolver.resolve_atm_option("BTC", "CE", spot_price=50_000.0)
     sig_opt = Signal(
         signal_id="s_be_opt",
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         instrument_key=opt_spec.instrument_key,
         side="BUY",
         qty=1,
@@ -1461,7 +1458,7 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
     assert fut_uncapped.on_candle(huge_bar) is not None
 
     opt_capped = OptionsDirectionalMomentumStrategy(
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         underlying="BTC",
         instrument_type="OPTIONS",
         perp_key="DELTA_PERP:BTCUSD",
@@ -1474,7 +1471,7 @@ def test_quant_fixes_auto_be_atr_caps_and_isolated_shadow_execution(tmp_path: Pa
         cooldown_bars=1,
     )
     opt_uncapped = OptionsDirectionalMomentumStrategy(
-        strategy_id="btc_opt_momentum_sh_v1",
+        strategy_id="fixture_opt_uncapped",
         underlying="BTC",
         instrument_type="OPTIONS",
         perp_key="DELTA_PERP:BTCUSD",
@@ -1640,7 +1637,7 @@ def test_options_exit_context_uses_contract_spread_not_perp(tmp_path: Path) -> N
     )
     sig = Signal(
         signal_id="s_opt_ctx_1",
-        strategy_id="btc_opt_momentum",
+        strategy_id="fixture_opt_directional",
         instrument_key=opt_spec.instrument_key,
         side="BUY",
         qty=2,
@@ -1750,13 +1747,13 @@ def test_audit_regressions_live_fx_mirror_capital_replay_funding_and_backtest(tm
     sig_mirror = inspect.signature(DeltaLiveMirror.mirror_order)
     assert sig_mirror.parameters["paper_capital"].default == DEFAULT_CAPITAL_POOL
 
-    # 3) backtest_delta ENGINE_MAP covers all 32 PAPER cartridges and ignores SHADOW
+    # 3) backtest_delta ENGINE_MAP covers all 39 PAPER cartridges and ignores SHADOW
     paper_ids = []
     for p in sorted((ROOT_DIR / "strategy" / "plugins").glob("*.toml")):
         cfg = tomllib.loads(p.read_text(encoding="utf-8"))
         if str(cfg.get("lifecycle_state") or "PAPER").upper() != "SHADOW":
             paper_ids.append(cfg["strategy_id"])
-    assert len(paper_ids) == 40
+    assert len(paper_ids) == 39
     assert set(paper_ids).issubset(set(backtest_delta.ENGINE_MAP.keys()))
 
     # 4) replay_recorded_day handles 08:00 UTC funding boundary + UTC rollover cleanly
@@ -1874,7 +1871,6 @@ def test_options_trend_breakout_and_l2_obi_wall_guard() -> None:
 
 
 def test_sl_safe_isolated_leverage_margin_and_live_sync(tmp_path: Path) -> None:
-    from core.models import ContractSpec
     from core.utils import compute_isolated_margin_pct
     from execution.delta_live_mirror import DeltaLiveMirror
 
@@ -1911,12 +1907,10 @@ def test_sl_safe_isolated_leverage_margin_and_live_sync(tmp_path: Path) -> None:
     store = DeskStore(tmp_path / "lev_pos.db")
     broker = PaperBroker(usd_inr_rate=85.0)
     book = PositionBook(store, usd_inr_rate=85.0)
-    eth_spec = ContractSpec(
-        instrument_key="DELTA_PERP:ETHUSD",
-        exchange="DELTA_INDIA",
-        underlying="ETH",
-        trading_symbol="ETHUSD",
-        instrument_type="FUTURES",
+    from tests._factories import make_perp_spec
+
+    eth_spec = make_perp_spec(
+        "ETH",
         product_id=3136,
         contract_value=0.01,
         initial_margin_pct=0.005,

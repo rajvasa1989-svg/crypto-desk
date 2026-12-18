@@ -108,6 +108,8 @@ class RiskGate:
 
     @property
     def open_risk_cap_inr(self) -> float:
+        if self.max_open_risk_pct_of_daily_sl <= 0.0:
+            return 0.0
         return round(self.daily_loss_limit_inr * self.max_open_risk_pct_of_daily_sl, 2)
 
     @property
@@ -312,44 +314,48 @@ class RiskGate:
             return True
         return False
 
-    def evaluate(
+    @staticmethod
+    def _pos_direction(pos: Position) -> str:
+        return (pos.direction or ("BULL" if pos.side.upper() == "BUY" else "BEAR")).upper()
+
+    def _check_basic_signal_and_desk_state(
         self,
         signal: Signal,
         *,
         open_positions: list[Position],
-        contract_value: float = 1.0,
-        initial_margin_pct: float = 0.0,
-        maintenance_margin_pct: float = 0.0,
-        last_feed_ts_ms: int | None = None,
-        now_ts_ms: int | None = None,
-        spread_bps: float | None = None,
-        require_spread: bool = False,
-        top_book_qty: int | None = None,
-        require_depth: bool = False,
-    ) -> RiskDecision:
+        contract_value: float,
+        last_feed_ts_ms: int | None,
+        now_ts_ms: int | None,
+        spread_bps: float | None,
+    ) -> RiskDecision | None:
         if self.raw_equity <= 0.0:
             self.halted = True
             self.halt_reason = "INSOLVENT"
         if self.halted:
             return RiskDecision(False, f"DESK_HALTED:{self.halt_reason or 'MANUAL'}")
-
         if not (math.isfinite(signal.ref_price) and signal.ref_price > 0.0 and signal.qty > 0):
             return RiskDecision(False, "NON_FINITE_OR_INVALID_SIGNAL")
         if not (math.isfinite(contract_value) and contract_value > 0.0):
             return RiskDecision(False, "NON_FINITE_CONTRACT_VALUE")
         if spread_bps is not None and not math.isfinite(spread_bps):
             return RiskDecision(False, "NON_FINITE_SPREAD")
-
         if signal.underlying.upper() in self.paused_underlyings:
             return RiskDecision(False, f"UNDERLYING_PAUSED:{signal.underlying.upper()}")
-
         if self.check_daily_drawdown(open_positions):
             return RiskDecision(False, "DAILY_LOSS_LIMIT_BREACHED")
+        if (
+            last_feed_ts_ms is not None
+            and now_ts_ms is not None
+            and (now_ts_ms - last_feed_ts_ms) > self.max_feed_age_ms
+        ):
+            return RiskDecision(False, "FEED_STALE")
+        return None
 
-        if last_feed_ts_ms is not None and now_ts_ms is not None:
-            if (now_ts_ms - last_feed_ts_ms) > self.max_feed_age_ms:
-                return RiskDecision(False, "FEED_STALE")
-
+    def _check_concentration_and_locks(
+        self,
+        signal: Signal,
+        open_positions: list[Position],
+    ) -> RiskDecision | None:
         if any(p.strategy_id == signal.strategy_id for p in open_positions):
             return RiskDecision(False, "STRATEGY_POSITION_OPEN")
 
@@ -359,7 +365,7 @@ class RiskGate:
             if any(
                 p.instrument_type.upper() == "OPTIONS"
                 and p.underlying.upper() == sig_u
-                and (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() == sig_dir
+                and self._pos_direction(p) == sig_dir
                 for p in open_positions
             ):
                 return RiskDecision(False, f"OPTION_DUPLICATE_LOCK:{sig_u}:{sig_dir}")
@@ -372,11 +378,7 @@ class RiskGate:
             return RiskDecision(False, f"MAX_OPEN_POSITIONS:{self.max_open_positions}")
 
         if self.max_desk_same_direction > 0:
-            same_dir_count = sum(
-                1
-                for p in open_positions
-                if (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() == sig_dir
-            )
+            same_dir_count = sum(1 for p in open_positions if self._pos_direction(p) == sig_dir)
             if same_dir_count >= self.max_desk_same_direction:
                 return RiskDecision(False, f"MAX_DESK_SAME_DIR:{sig_dir}:{self.max_desk_same_direction}")
 
@@ -387,11 +389,21 @@ class RiskGate:
                 1
                 for p in open_positions
                 if UNDERLYING_CLUSTER.get(p.underlying.upper(), "") == cluster
-                and (p.direction or ("BULL" if p.side.upper() == "BUY" else "BEAR")).upper() == sig_dir
+                and self._pos_direction(p) == sig_dir
             )
             if cluster_same_dir >= cluster_cap:
                 return RiskDecision(False, f"CLUSTER_SAME_DIR_CAP:{cluster}:{sig_dir}:{cluster_cap}")
+        return None
 
+    @staticmethod
+    def _check_microstructure_gates(
+        signal: Signal,
+        *,
+        spread_bps: float | None,
+        require_spread: bool,
+        top_book_qty: int | None,
+        require_depth: bool,
+    ) -> RiskDecision | None:
         if signal.exit_plan and signal.exit_plan.max_spread_bps:
             if spread_bps is None:
                 if require_spread:
@@ -408,7 +420,17 @@ class RiskGate:
                     False,
                     f"L2_DEPTH_TOO_THIN:{top_book_qty}<{signal.exit_plan.min_top_book_qty}",
                 )
+        return None
 
+    def _check_margin_and_risk_caps(
+        self,
+        signal: Signal,
+        *,
+        open_positions: list[Position],
+        contract_value: float,
+        initial_margin_pct: float,
+        maintenance_margin_pct: float,
+    ) -> RiskDecision | None:
         used_margin = sum(
             self.estimate_margin_inr(
                 price=p.entry_price,
@@ -451,9 +473,52 @@ class RiskGate:
         new_risk = self.signal_risk_at_stop_inr(signal, contract_value)
         if not (math.isfinite(open_risk) and math.isfinite(new_risk)):
             return RiskDecision(False, "NON_FINITE_RISK")
-        if (open_risk + new_risk) > self.open_risk_cap_inr:
+        if self.max_open_risk_pct_of_daily_sl > 0.0 and (open_risk + new_risk) > self.open_risk_cap_inr:
             return RiskDecision(False, "MAX_OPEN_RISK_CAP")
+        return None
 
+    def evaluate(
+        self,
+        signal: Signal,
+        *,
+        open_positions: list[Position],
+        contract_value: float = 1.0,
+        initial_margin_pct: float = 0.0,
+        maintenance_margin_pct: float = 0.0,
+        last_feed_ts_ms: int | None = None,
+        now_ts_ms: int | None = None,
+        spread_bps: float | None = None,
+        require_spread: bool = False,
+        top_book_qty: int | None = None,
+        require_depth: bool = False,
+    ) -> RiskDecision:
+        for decision in (
+            self._check_basic_signal_and_desk_state(
+                signal,
+                open_positions=open_positions,
+                contract_value=contract_value,
+                last_feed_ts_ms=last_feed_ts_ms,
+                now_ts_ms=now_ts_ms,
+                spread_bps=spread_bps,
+            ),
+            self._check_concentration_and_locks(signal, open_positions),
+            self._check_microstructure_gates(
+                signal,
+                spread_bps=spread_bps,
+                require_spread=require_spread,
+                top_book_qty=top_book_qty,
+                require_depth=require_depth,
+            ),
+            self._check_margin_and_risk_caps(
+                signal,
+                open_positions=open_positions,
+                contract_value=contract_value,
+                initial_margin_pct=initial_margin_pct,
+                maintenance_margin_pct=maintenance_margin_pct,
+            ),
+        ):
+            if decision is not None:
+                return decision
         return RiskDecision(True, "OK")
 
     def snapshot(self, open_positions: list[Position]) -> dict[str, object]:
@@ -508,7 +573,11 @@ class RiskGate:
             "daily_loss_limit_inr": self.daily_loss_limit_inr,
             "open_risk_at_stop_inr": round(open_risk, 2),
             "open_risk_cap_inr": self.open_risk_cap_inr,
-            "open_risk_util_pct": round((open_risk / max(self.open_risk_cap_inr, 1.0)) * 100.0, 1),
+            "open_risk_util_pct": (
+                round((open_risk / max(self.open_risk_cap_inr, 1.0)) * 100.0, 1)
+                if self.open_risk_cap_inr > 0.0
+                else 0.0
+            ),
             "open_reward_at_target_inr": round(open_reward, 2),
             "portfolio_rr": portfolio_rr,
             "daily_realized_pnl": round(self._daily_realized_pnl, 2),

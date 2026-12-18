@@ -313,7 +313,7 @@ def test_fix28_cancel_only_blocks_entries_and_expires_when_stale(tmp_path: Path)
 
     # Once status check is >5m stale, cancel_only auto-expires
     daemon._status_checked_ms = now - 360_000
-    pos2, reason2 = daemon._process_signal(sig, allow_mirror=False, auto_size=False, apply_smart_filters=False)
+    _, reason2 = daemon._process_signal(sig, allow_mirror=False, auto_size=False, apply_smart_filters=False)
     assert reason2 != "EXCHANGE_CANCEL_ONLY"
     assert daemon._cancel_only == []
 
